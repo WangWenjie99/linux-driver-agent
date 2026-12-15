@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linux-driver-agent"
+version = "1.0.0"
+description = "Autonomous Linux 6.12 kernel driver KUnit test-generation, self-repair, and mutation-testing Agent."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "WangWenjie99"},
+]
+keywords = ["linux-kernel", "kunit", "ai-agent", "unit-testing", "mutation-testing", "device-drivers"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Operating System Kernels :: Linux",
+]
+dependencies = []
+
+[project.optional-dependencies]
+gemini = ["google-genai>=1.0.0"]
+
+[project.scripts]
+linux-driver-agent = "src.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/WangWenjie99/linux-driver-agent"
+Repository = "https://github.com/WangWenjie99/linux-driver-agent"
+Issues = "https://github.com/WangWenjie99/linux-driver-agent/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.prompts" = ["*.md"]

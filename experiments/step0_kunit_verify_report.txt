@@ -1,0 +1,93 @@
+Step 0 Verification Report (2026-12-14T13:09:41.071862Z)
+Kernel: linux-6.12
+KUnit Backend: MODE=x86_64
+
+================ step0_example_test.log ================
+stty: 'standard input': Inappropriate ioctl for device
+[12:50:09] Configuring KUnit Kernel ...
+Regenerating .config ...
+Populating config with:
+$ make ARCH=x86_64 O=.kunit olddefconfig
+[12:50:11] Building KUnit Kernel ...
+Populating config with:
+$ make ARCH=x86_64 O=.kunit olddefconfig
+Building with:
+$ make all compile_commands.json ARCH=x86_64 O=.kunit --jobs=2
+[13:00:40] Starting KUnit Kernel (1/1)...
+[13:00:40] ============================================================
+Running tests with:
+$ qemu-system-x86_64 -nodefaults -m 1024 -kernel .kunit/arch/x86/boot/bzImage -append 'kunit.filter_glob=example* kunit.enable=1 console=ttyS0 kunit_shutdown=reboot' -no-reboot -nographic -serial stdio
+[13:00:43] ================= example_init (1 subtest) =================
+[13:00:43] [PASSED] example_init_test
+[13:00:43] ================== [PASSED] example_init ===================
+[13:00:43] =================== example (9 subtests) ===================
+[13:00:43] [PASSED] example_simple_test
+[13:00:43] [SKIPPED] example_skip_test
+[13:00:43] [SKIPPED] example_mark_skipped_test
+[13:00:43] [PASSED] example_all_expect_macros_test
+[13:00:43] [PASSED] example_static_stub_test
+[13:00:43] [PASSED] example_static_stub_using_fn_ptr_test
+[13:00:43] [PASSED] example_priv_test
+[13:00:43] =================== example_params_test  ===================
+[13:00:43] [SKIPPED] example value 3
+[13:00:43] [PASSED] example value 2
+[13:00:43] [PASSED] example value 1
+[13:00:43] [SKIPPED] example value 0
+[13:00:43] =============== [PASSED] example_params_test ===============
+[13:00:43] [PASSED] example_slow_test
+[13:00:43] ===================== [PASSED] example =====================
+[13:00:43] ============================================================
+[13:00:43] Testing complete. Ran 13 tests: passed: 9, skipped: 4
+[13:00:43] Elapsed time: 634.435s total, 2.334s configuring, 629.163s building, 2.538s running
+
+
+================ step0_clk_test.log ================
+[13:09:38] [PASSED] clk_fixed_rate_parent_rate_test
+[13:09:38] [PASSED] clk_fixed_rate_parent_accuracy_test
+[13:09:38] ============== [PASSED] clk_fixed_rate_parent ==============
+[13:09:38] =========== clk-gate-register-test (6 subtests) ============
+[13:09:38] [PASSED] clk_gate_register_test_dev
+[13:09:38] [PASSED] clk_gate_register_test_parent_names
+[13:09:38] [PASSED] clk_gate_register_test_parent_data
+[13:09:38] [PASSED] clk_gate_register_test_parent_data_legacy
+[13:09:38] [PASSED] clk_gate_register_test_parent_hw
+[13:09:38] [PASSED] clk_gate_register_test_hiword_invalid
+[13:09:38] ============= [PASSED] clk-gate-register-test ==============
+[13:09:38] ================ clk-gate-test (3 subtests) ================
+[13:09:38] [PASSED] clk_gate_test_parent_rate
+[13:09:38] [PASSED] clk_gate_test_enable
+[13:09:38] [PASSED] clk_gate_test_disable
+[13:09:38] ================== [PASSED] clk-gate-test ==================
+[13:09:38] ============ clk-gate-invert-test (2 subtests) =============
+[13:09:38] [PASSED] clk_gate_test_invert_enable
+[13:09:38] [PASSED] clk_gate_test_invert_disable
+[13:09:38] ============== [PASSED] clk-gate-invert-test ===============
+[13:09:38] ============ clk-gate-hiword-test (2 subtests) =============
+[13:09:38] [PASSED] clk_gate_test_hiword_enable
+[13:09:38] [PASSED] clk_gate_test_hiword_disable
+[13:09:38] ============== [PASSED] clk-gate-hiword-test ===============
+[13:09:38] ========== clk-gate-is_enabled-test (4 subtests) ===========
+[13:09:38] [PASSED] clk_gate_test_is_enabled
+[13:09:38] [PASSED] clk_gate_test_is_disabled
+[13:09:38] [PASSED] clk_gate_test_is_enabled_inverted
+[13:09:38] [PASSED] clk_gate_test_is_disabled_inverted
+[13:09:38] ============ [PASSED] clk-gate-is_enabled-test =============
+[13:09:38] ============ clk-fd-approximation (4 subtests) =============
+[13:09:38] [PASSED] clk_fd_test_approximation_max_denominator
+[13:09:38] [PASSED] clk_fd_test_approximation_max_numerator
+[13:09:38] [PASSED] clk_fd_test_approximation_max_denominator_zero_based
+[13:09:38] [PASSED] clk_fd_test_approximation_max_numerator_zero_based
+[13:09:38] ============== [PASSED] clk-fd-approximation ===============
+[13:09:38] ============================================================
+[13:09:38] Testing complete. Ran 99 tests: passed: 95, skipped: 4
+[13:09:38] Elapsed time: 534.410s total, 2.311s configuring, 529.721s building, 2.145s running
+
+
+================ step0_regmap_test.log ================
+ERROR:root:Not all Kconfig options selected in kunitconfig were in the generated .config.
+This is probably due to unsatisfied dependencies.
+Missing: CONFIG_REGMAP=y, CONFIG_REGMAP_KUNIT=y
+[13:09:38] Configuring KUnit Kernel ...
+Regenerating .config ...
+Populating config with:
+$ make ARCH=x86_64 O=.kunit olddefconfig

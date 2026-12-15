@@ -1,0 +1,54 @@
+"""Unified CLI entrypoint for Linux-Driver-Agent.
+
+Examples:
+  linux-driver-agent list-tasks
+  linux-driver-agent prepare --kernel-dir /content/work/linux-6.12 --build-dir /content/work/.kunit_p1
+  linux-driver-agent evaluate --task-id p1_easy_rtc_lib --test-file my_test.c --kernel-dir ... --build-dir ...
+  linux-driver-agent run --backend deepseek --tier all --kernel-dir ... --build-dir ... --output-dir ...
+  linux-driver-agent mutate --kernel-dir ... --build-dir ... --output-dir ... --suite v3=...
+"""
+
+from __future__ import annotations
+
+import sys
+from typing import List, Optional
+
+from src.benchmark import evaluate_kunit, mutation_eval, run_experiment
+
+HELP_TEXT = """usage: linux-driver-agent <command> [args...]
+
+Autonomous Linux 6.12 kernel driver KUnit test-generation & mutation-testing Agent.
+
+commands:
+  list-tasks   List the 16 benchmark driver tasks (Easy / Medium / Hard)
+  prepare      One-time Linux 6.12 x86_64 KUnit + gcov + BusyBox initramfs setup
+  evaluate     Incrementally compile & run one candidate KUnit C test in QEMU
+  smoke-test   Run built-in golden KUnit smoke test on drivers/rtc/lib.c
+  run          Run Baseline vs ReAct Agent KUnit benchmark (with checkpoint resume)
+  mutate       Run 9-operator driver Mutation Testing to measure real bug-catch rate
+
+Run `linux-driver-agent <command> --help` for command-specific flags.
+"""
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(HELP_TEXT.strip())
+        return 0
+
+    cmd, rest = args[0], args[1:]
+    if cmd in ("list-tasks", "prepare", "evaluate", "smoke-test"):
+        return evaluate_kunit.main([cmd] + rest)
+    if cmd == "run":
+        return run_experiment.main(rest)
+    if cmd == "mutate":
+        return mutation_eval.main(rest)
+
+    print(f"Unknown command: '{cmd}'\n", file=sys.stderr)
+    print(HELP_TEXT.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

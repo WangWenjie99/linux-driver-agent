@@ -1,0 +1,47 @@
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+*.swp
+*.swo
+
+# Secrets & environment
+.env
+.env.*
+*.key
+*.pem
+
+# Linux kernel sources, build caches, and coverage artifacts (never commit to Git)
+linux-*/
+*.tar.xz
+*.tar.zst
+*.cpio.gz
+.kunit*/
+*.o
+*.ko
+*.gcno
+*.gcda
+*.gcov
+*.info
+
+# Local cross-session personal workspace notes & bulky raw trajectories (kept privately on local/Drive)
+00_RESUME_HERE.md
+01_PROJECT_ROADMAP.md
+02_PROGRESS.json
+AGENTS.md
+experiments/*/report.json
+experiments/*/mutation_report.json
+experiments/*/trajectories/
+experiments/*/per_task/
+experiments/*/baseline_tests/
+experiments/*/agent_tests/
