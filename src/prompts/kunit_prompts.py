@@ -87,13 +87,24 @@ MODULE_LICENSE("GPL");
 """
 
 
-def get_agent_system_prompt(include_driver_guide: bool = True) -> str:
-    if not include_driver_guide:
-        return AGENT_BASE_SYSTEM_PROMPT
-    guide = load_driver_guide()
-    if not guide:
-        return AGENT_BASE_SYSTEM_PROMPT
-    return f"{AGENT_BASE_SYSTEM_PROMPT}\n\n---\n\n{guide}\n"
+MUTATION_GUIDED_ADDENDUM = """## Stage 2: Mutation-Guided Assertion Hardening (Agent v4)
+- You also have `probe_mutants` (Args: `{"max_mutants": 3}`), and the harness may automatically probe your passing suite against realistic simulated driver bugs (off-by-one boundary shifts, suppressed errnos, flipped bitmasks) when you call `finish`.
+- When surviving mutants are reported, DO NOT weaken or delete existing passing tests. Instead, inspect the exact `original_line` vs `mutated_line` and `assertion_hint`, add targeted boundary inputs (`limit - 1`, `limit`, `limit + 1`, exact negative errnos, exact register bits), and re-verify with `write_and_run_test` so the test suite passes 100% on the real driver while catching those faults!
+"""
+
+
+def get_agent_system_prompt(
+    include_driver_guide: bool = True,
+    mutation_guided: bool = False,
+) -> str:
+    parts = [AGENT_BASE_SYSTEM_PROMPT]
+    if mutation_guided:
+        parts.append(MUTATION_GUIDED_ADDENDUM.strip())
+    if include_driver_guide:
+        guide = load_driver_guide()
+        if guide:
+            parts.append(guide)
+    return "\n\n---\n\n".join(parts) + "\n"
 
 
 AGENT_SYSTEM_PROMPT = get_agent_system_prompt(include_driver_guide=True)

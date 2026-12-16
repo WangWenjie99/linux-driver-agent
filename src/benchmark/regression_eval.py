@@ -128,6 +128,8 @@ def evaluate_real_bug_regression(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if ap.returncode != 0:

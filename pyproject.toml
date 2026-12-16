@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-driver-agent"
-version = "1.1.0"
-description = "Autonomous Linux 6.12 kernel driver KUnit test-generation, static-driver in-file testing, mutation & real-bug regression verification Agent."
+version = "1.2.0"
+description = "Autonomous Linux 6.12 kernel driver KUnit test-generation, two-stage mutation-guided Agent v4, static-driver in-file testing & real-bug regression verification."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"

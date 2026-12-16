@@ -16,7 +16,13 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from src.benchmark import evaluate_kunit, mutation_eval, regression_eval, run_experiment
+from src.benchmark import (
+    evaluate_kunit,
+    mutation_eval,
+    regression_eval,
+    run_experiment,
+    upstream_eval,
+)
 from src.tools.driver_analyzer import analyze_driver_file
 
 HELP_TEXT = """usage: linux-driver-agent <command> [args...]
@@ -24,14 +30,15 @@ HELP_TEXT = """usage: linux-driver-agent <command> [args...]
 Autonomous Linux 6.12 kernel driver KUnit test-generation & mutation-testing Agent.
 
 commands:
-  list-tasks   List benchmark driver tasks (Easy / Medium / Hard)
-  analyze      Statically analyze any Linux driver .c file (Kconfig, Makefile, static/exported fns)
-  prepare      One-time Linux 6.12 x86_64 KUnit + gcov + BusyBox initramfs (+ optional KASAN/UBSAN)
-  evaluate     Incrementally compile & run one candidate KUnit C test in QEMU
-  smoke-test   Run built-in golden KUnit smoke test on drivers/rtc/lib.c
-  run          Run Baseline vs ReAct Agent KUnit benchmark (with checkpoint resume)
-  mutate       Run driver Mutation Testing to measure real bug-catch rate
-  regress      Verify KUnit suites against real upstream Linux 6.12.y Fixes bug regressions
+  list-tasks     List benchmark driver tasks (Easy / Medium / Hard)
+  analyze        Statically analyze any Linux driver .c file (Kconfig, Makefile, static/exported fns)
+  prepare        One-time Linux 6.12 x86_64 KUnit + gcov + BusyBox initramfs (+ optional KASAN/UBSAN)
+  evaluate       Incrementally compile & run one candidate KUnit C test in QEMU
+  smoke-test     Run built-in golden KUnit smoke test on drivers/rtc/lib.c
+  run            Run Baseline vs ReAct Agent KUnit benchmark (with checkpoint resume)
+  mutate         Run driver Mutation Testing to measure real bug-catch rate
+  regress        Verify KUnit suites against real upstream Linux 6.12.y Fixes bug regressions
+  upstream-eval  Evaluate Linux 6.12 human-written upstream KUnit tests as reference upper bound
 
 Run `linux-driver-agent <command> --help` for command-specific flags.
 """
@@ -81,6 +88,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return mutation_eval.main(rest)
     if cmd == "regress":
         return regression_eval.main(rest)
+    if cmd == "upstream-eval":
+        return upstream_eval.main(rest)
 
     print(f"Unknown command: '{cmd}'\n", file=sys.stderr)
     print(HELP_TEXT.strip(), file=sys.stderr)

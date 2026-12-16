@@ -346,6 +346,9 @@ def run_benchmark_experiment(
     resume: bool = True,
     include_driver_guide: bool = True,
     coverage_target_pct: float = 75.0,
+    mutation_guided: bool = False,
+    max_mutation_probes: int = 2,
+    mutation_probe_mutants: int = 3,
 ) -> Dict[str, Any]:
     """Run Baseline and/or Agent across selected tasks with per-task checkpointing & resume."""
     output_dir = Path(output_dir)
@@ -430,6 +433,9 @@ def run_benchmark_experiment(
                         verbose=True,
                         include_driver_guide=include_driver_guide,
                         coverage_target_pct=coverage_target_pct,
+                        mutation_guided=mutation_guided,
+                        max_mutation_probes=max_mutation_probes,
+                        mutation_probe_mutants=mutation_probe_mutants,
                     )
                 except Exception as exc:
                     print(f"  ⚠️ Agent runtime error on {task.task_id}: {exc}")
@@ -524,6 +530,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=75.0,
         help="Minimum line coverage threshold for one-time coverage-guided finish nudge (0 to disable).",
     )
+    parser.add_argument(
+        "--mutation-guided",
+        action="store_true",
+        help="Enable Agent v4 Stage 2 mutation-guided assertion hardening (strictly Dev-partition mutants).",
+    )
+    parser.add_argument(
+        "--max-mutation-probes",
+        type=int,
+        default=2,
+        help="Maximum Stage 2 Dev-mutant probes per task when --mutation-guided is enabled.",
+    )
+    parser.add_argument(
+        "--mutation-probe-mutants",
+        type=int,
+        default=3,
+        help="Maximum Dev-partition mutants tested per Stage 2 probe.",
+    )
 
     args = parser.parse_args(argv)
 
@@ -565,6 +588,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         resume=not args.no_resume,
         include_driver_guide=not args.no_driver_guide,
         coverage_target_pct=args.coverage_target,
+        mutation_guided=args.mutation_guided,
+        max_mutation_probes=args.max_mutation_probes,
+        mutation_probe_mutants=args.mutation_probe_mutants,
     )
     return 0
 

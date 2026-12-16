@@ -17,12 +17,18 @@ Security & benchmark integrity:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.benchmark.evaluate_kunit import EvalResult, evaluate_candidate
+from src.benchmark.mutation_eval import (
+    MutantEvalFn,
+    MutationProbeResult,
+    probe_dev_mutants,
+)
 from src.benchmark.tasks import KUnitTask
 
 
@@ -262,6 +268,9 @@ class KernelToolBox:
         jobs: Optional[int] = None,
         timeout_sec: int = 90,
         evaluator_fn: Optional[EvaluatorFn] = None,
+        enable_mutation_probe: bool = False,
+        mutant_evaluator_fn: Optional[MutantEvalFn] = None,
+        coverage_target_pct: float = 75.0,
     ) -> None:
         self.task = task
         self.kernel_dir = Path(kernel_dir).resolve()
@@ -271,12 +280,18 @@ class KernelToolBox:
         self.jobs = jobs
         self.timeout_sec = timeout_sec
         self._evaluator_fn = evaluator_fn
+        self.enable_mutation_probe = enable_mutation_probe
+        self._mutant_evaluator_fn = mutant_evaluator_fn
+        self.coverage_target_pct = coverage_target_pct
 
         self.latest_code: Optional[str] = None
         self.latest_eval: Optional[EvalResult] = None
         self.best_code: Optional[str] = None
         self.best_eval: Optional[EvalResult] = None
         self.eval_count: int = 0
+        self.mutation_probe_count: int = 0
+        self.latest_mutation_probe: Optional[MutationProbeResult] = None
+        self.last_probed_code: Optional[str] = None
 
     def _safe_kernel_path(self, rel_path: str) -> Tuple[Optional[Path], Optional[str]]:
         clean = rel_path.strip().lstrip("/")
@@ -372,11 +387,16 @@ class KernelToolBox:
                     q,
                     str(search_root),
                 ]
+            grep_env = os.environ.copy()
+            grep_env["LC_ALL"] = "C"
             proc = subprocess.run(
                 grep_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=grep_env,
                 timeout=20,
                 check=False,
             )
@@ -476,7 +496,13 @@ class KernelToolBox:
             )
 
         self.latest_eval = res
-        if self.best_eval is None or eval_rank_key(res) > eval_rank_key(self.best_eval):
+        # Use `>=` on passing candidates so Stage 2 assertion-hardening edits (same coverage & pass
+        # count, stronger assertions) always replace older weaker passing suites without allowing regressions.
+        if (
+            self.best_eval is None
+            or eval_rank_key(res) > eval_rank_key(self.best_eval)
+            or (res.kunit_passed and eval_rank_key(res) >= eval_rank_key(self.best_eval))
+        ):
             self.best_eval = res
             self.best_code = self.latest_code
 
@@ -485,6 +511,74 @@ class KernelToolBox:
             candidate_code=self.latest_code,
             kernel_dir=self.kernel_dir,
         )
+
+    def run_dev_mutation_probe(self, max_mutants: int = 3) -> Optional[MutationProbeResult]:
+        """Run isolated `dev`-partition mutation probing on the best passing candidate test."""
+        if (
+            self.best_eval is None
+            or not self.best_eval.kunit_passed
+            or self.best_eval.sanitizer_error
+            or not self.best_code
+        ):
+            return None
+
+        self.mutation_probe_count += 1
+        covered = self.best_eval.covered_lines or None
+        probe_res = probe_dev_mutants(
+            task=self.task,
+            test_code=self.best_code,
+            kernel_dir=self.kernel_dir,
+            build_dir=self.build_dir,
+            covered_lines=covered,
+            max_mutants=max(1, min(int(max_mutants or 3), 5)),
+            jobs=self.jobs,
+            timeout_sec=min(self.timeout_sec, 60),
+            evaluator_fn=self._mutant_evaluator_fn,
+        )
+        self.latest_mutation_probe = probe_res
+        self.last_probed_code = self.best_code
+        return probe_res
+
+    def probe_mutants(self, max_mutants: int = 3) -> str:
+        """Tool wrapper: probe surviving dev-partition mutants and format actionable feedback."""
+        if not self.enable_mutation_probe:
+            return "ERROR: `probe_mutants` is disabled in this run (enable with --mutation-guided)."
+        if (
+            self.best_eval is None
+            or not self.best_eval.kunit_passed
+            or self.best_eval.sanitizer_error
+            or not self.best_code
+        ):
+            return (
+                "ERROR: You must first produce a compiling, 100%-passing, sanitizer-clean KUnit suite "
+                "via `write_and_run_test` before calling `probe_mutants`."
+            )
+        # Stage 1 -> Stage 2 discipline: avoid wasting turns probing mutants when coverage is still low!
+        effective_cov = (
+            self.best_eval.target_line_coverage_pct
+            if self.best_eval.target_lines_total > 0
+            else self.best_eval.line_coverage_pct
+        )
+        effective_uncov = (
+            self.best_eval.target_uncovered_lines
+            if self.best_eval.target_lines_total > 0
+            else self.best_eval.uncovered_lines
+        )
+        if self.coverage_target_pct > 0 and effective_cov < self.coverage_target_pct and effective_uncov:
+            preview = build_uncovered_source_preview(
+                kernel_dir=self.kernel_dir,
+                target_file=self.task.target_file,
+                uncovered_lines=effective_uncov,
+            )
+            preview_txt = ("\n\nUncovered source preview:\n" + "\n\n".join(preview)) if preview else ""
+            return (
+                f"STAGE 1 FIRST: Your coverage is only {effective_cov}% (below {self.coverage_target_pct}%). "
+                "Expand test cases to cover the remaining target branches via `write_and_run_test` BEFORE "
+                f"running Stage 2 `probe_mutants`.{preview_txt}"
+            )
+        probe_res = self.run_dev_mutation_probe(max_mutants=max_mutants)
+        assert probe_res is not None
+        return json.dumps(probe_res.to_dict(), indent=2, ensure_ascii=False)
 
     def write_and_run_test(self, code: str) -> str:
         """Single-turn combined action: save candidate C test, compile, run QEMU KUnit, and return feedback."""
@@ -514,7 +608,9 @@ class KernelToolBox:
             return self.write_test_file(code=str(args.get("code", "")))
         if action == "run_kunit_and_parse":
             return self.run_kunit_and_parse()
-        return (
-            f"ERROR: unknown action '{action}'. Valid actions: "
-            "read_file, search_code, write_and_run_test, write_test_file, run_kunit_and_parse, finish."
-        )
+        if action == "probe_mutants":
+            return self.probe_mutants(max_mutants=args.get("max_mutants", 3))
+        valid = "read_file, search_code, write_and_run_test, write_test_file, run_kunit_and_parse, finish"
+        if self.enable_mutation_probe:
+            valid = "read_file, search_code, write_and_run_test, probe_mutants, write_test_file, run_kunit_and_parse, finish"
+        return f"ERROR: unknown action '{action}'. Valid actions: {valid}."

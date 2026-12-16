@@ -28,13 +28,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import hashlib
 import json
 import os
 import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from src.benchmark.evaluate_kunit import EvalResult, evaluate_candidate
 from src.benchmark.tasks import DEFAULT_TASKS_PATH, KUnitTask, load_tasks
@@ -45,7 +46,7 @@ SKIP_LINE_RE = re.compile(
     r"#|"
     r"//|"
     r"/\*|"
-    r"\*|"
+    r"\*(?:\s|/|$)|"
     r"EXPORT_SYMBOL|"
     r"MODULE_|"
     r"pr_|dev_|printk|WARN|BUG_ON|DRM_|kunit_|"
@@ -76,6 +77,83 @@ OR_ASSIGN_RE = re.compile(r" \|= ")
 AND_ASSIGN_RE = re.compile(r" &= ")
 IF_BITMASK_RE = re.compile(r"^(\s*if\s*)\(([^()]*&[^()]*)\)(\s*\{?\s*)$")
 RET_FIELD_RE = re.compile(r"\breturn\s+([a-zA-Z_]\w*(?:->|\.)[a-zA-Z_]\w*)\s*;")
+# 4 new Linux-driver-specific operators (v1.2)
+ERR_PTR_RET_RE = re.compile(r"\breturn\s+ERR_PTR\s*\([^;]+\)\s*;")
+IF_IS_ERR_RE = re.compile(r"^(\s*if\s*)\((IS_ERR(?:_OR_NULL)?\s*\([^()]+\))\)(\s*\{?\s*)$")
+BIT_LITERAL_RE = re.compile(r"\bBIT\s*\(\s*(\d+)\s*\)")
+BOUNDARY_CONST_RE = re.compile(r"(<=|>=| < | > )(\d+)\b")
+
+OPERATOR_HINTS: Dict[str, str] = {
+    "RELATIONAL_BOUNDARY": (
+        "An off-by-one boundary mutation (`<` <-> `<=` or `>` <-> `>=`) survived! "
+        "Add exact boundary test inputs right at the threshold (limit - 1, limit, limit + 1) and assert exact outputs."
+    ),
+    "BOUNDARY_CONST_SHIFT": (
+        "A numeric threshold constant mutation survived! "
+        "Test inputs immediately below, at, and above the constant boundary and assert exact return/errno values."
+    ),
+    "ERRNO_TO_ZERO": (
+        "A suppressed negative errno (`return -E...` -> `return 0`) survived! "
+        "Add a test triggering this error path and assert the exact negative errno with `KUNIT_EXPECT_EQ`."
+    ),
+    "ERR_PTR_CORRUPT": (
+        "Corrupting `ERR_PTR(-E...)` to `NULL` survived! "
+        "Assert `KUNIT_EXPECT_TRUE(test, IS_ERR(ptr))` and `KUNIT_EXPECT_EQ(test, PTR_ERR(ptr), -E...)`."
+    ),
+    "IS_ERR_NEGATE": (
+        "Inverting an `IS_ERR()` guard survived! "
+        "Test both valid and error-returning dependency paths and verify cleanup / propagated error codes."
+    ),
+    "EQUALITY_FLIP": (
+        "Inverting `==` <-> `!=` survived! "
+        "Add distinct test cases exercising both the matching and non-matching branches with exact assertions."
+    ),
+    "LOGICAL_FLIP": (
+        "Inverting `&&` <-> `||` survived! "
+        "Add asymmetric test cases where only ONE sub-condition is true and the other is false."
+    ),
+    "BITWISE_ARITH_FLIP": (
+        "Corrupting a bit shift or +/-1 offset survived! "
+        "Assert exact non-zero bit patterns / numerical outputs rather than loose non-zero checks."
+    ),
+    "BITWISE_ASSIGN_FLIP": (
+        "Flipping register bit set/clear (`|=` <-> `&=`) survived! "
+        "Read back the exact fake register word and assert the expected bitmask."
+    ),
+    "BIT_LITERAL_SHIFT": (
+        "Shifting a hardware register `BIT(n)` index survived! "
+        "Assert the exact bit position written to or read from the fake register."
+    ),
+    "IF_BITMASK_NEGATE": (
+        "Inverting a hardware flag bitmask check survived! "
+        "Test both flag-set and flag-clear configurations and assert distinct expected behavior."
+    ),
+    "BOOL_RETURN_FLIP": (
+        "Flipping `return true/false` survived! "
+        "Assert both `KUNIT_EXPECT_TRUE` and `KUNIT_EXPECT_FALSE` across normal and invalid cases."
+    ),
+    "RETURN_FIELD_ZERO": (
+        "Zeroing a returned struct field survived! "
+        "Populate a non-zero value in the fixture and assert the exact returned field value."
+    ),
+}
+
+# Operator priority for in-loop Dev Mutant probing (prioritizes historically hardest-to-kill bugs)
+DEV_PROBE_OP_PRIORITY: Dict[str, int] = {
+    "RELATIONAL_BOUNDARY": 0,
+    "BOUNDARY_CONST_SHIFT": 1,
+    "ERRNO_TO_ZERO": 2,
+    "ERR_PTR_CORRUPT": 3,
+    "EQUALITY_FLIP": 4,
+    "LOGICAL_FLIP": 5,
+    "BITWISE_ARITH_FLIP": 6,
+    "BIT_LITERAL_SHIFT": 7,
+    "IF_BITMASK_NEGATE": 8,
+    "BITWISE_ASSIGN_FLIP": 9,
+    "IS_ERR_NEGATE": 10,
+    "BOOL_RETURN_FLIP": 11,
+    "RETURN_FIELD_ZERO": 12,
+}
 
 
 @dataclasses.dataclass
@@ -238,15 +316,69 @@ def _try_mutate_line(line: str) -> List[Tuple[str, str]]:
         mut = line[: m.start()] + "return 0;" + line[m.end() :]
         candidates.append(("RETURN_FIELD_ZERO", mut))
 
+    # 10. Driver ERR_PTR corruption (`return ERR_PTR(-EINVAL);` -> `return NULL;`)
+    m = ERR_PTR_RET_RE.search(code)
+    if m:
+        mut = line[: m.start()] + "return NULL;" + line[m.end() :]
+        candidates.append(("ERR_PTR_CORRUPT", mut))
+
+    # 11. Driver IS_ERR / IS_ERR_OR_NULL guard negation
+    m = IF_IS_ERR_RE.match(code)
+    if m:
+        mut = f"{m.group(1)}(!{m.group(2)}){m.group(3)}"
+        candidates.append(("IS_ERR_NEGATE", mut))
+
+    # 12. Hardware register BIT(n) literal bit-index shift (0..30 -> n+1, 31 -> 30)
+    m = BIT_LITERAL_RE.search(code)
+    if m:
+        bit_n = int(m.group(1))
+        if 0 <= bit_n <= 31:
+            new_n = bit_n + 1 if bit_n < 31 else 30
+            mut = line[: m.start()] + f"BIT({new_n})" + line[m.end() :]
+            candidates.append(("BIT_LITERAL_SHIFT", mut))
+
+    # 13. Numeric boundary constant shift inside `if (...)` range check
+    if stripped.startswith("if ") or stripped.startswith("if("):
+        m = BOUNDARY_CONST_RE.search(code)
+        if m:
+            val = int(m.group(2))
+            if 2 <= val <= 65534:
+                mut = line[: m.start(2)] + str(val + 1) + line[m.end(2) :]
+                candidates.append(("BOUNDARY_CONST_SHIFT", mut))
+
     return candidates
+
+
+def classify_line_partition(task_id: str, line_no: int) -> str:
+    """Deterministically map (task_id, line_no) to 'dev' or 'heldout' with zero line overlap."""
+    digest = hashlib.sha256(f"{task_id}:L{line_no}".encode("utf-8")).digest()
+    return "dev" if (digest[0] % 2 == 0) else "heldout"
 
 
 def generate_mutants(
     source_text: str,
     task: KUnitTask,
     max_mutants: int = 5,
+    partition: str = "all",
+    covered_lines: Optional[Iterable[int]] = None,
+    prioritize_hard_ops: bool = False,
 ) -> List[Mutant]:
-    """Deterministically generate diverse, realistic single-line C mutants for a driver task."""
+    """Deterministically generate diverse, realistic single-line C mutants for a driver task.
+
+    Args:
+        partition:
+            - "all": all eligible lines (v1.0 default behavior).
+            - "dev": strictly the in-loop Dev Mutant line half (used by Agent v4 Stage 2).
+            - "heldout": strictly the blind Held-out Test Mutant line half (zero overlap with "dev").
+        covered_lines:
+            When provided, restrict candidate mutants to lines actually executed by the suite.
+        prioritize_hard_ops:
+            When True (e.g. Dev probing), break ties toward high-value boundary/errno operators.
+    """
+    if partition not in ("all", "dev", "heldout"):
+        raise ValueError(f"Unsupported partition '{partition}'; choose all, dev, or heldout.")
+
+    covered_set = set(covered_lines) if covered_lines is not None else None
     lines = source_text.splitlines()
     target_fn_set = set(task.target_functions)
 
@@ -287,24 +419,26 @@ def generate_mutants(
         close_braces = code.count("}")
 
         if brace_depth >= 1 and current_fn != "<global>":
-            is_target = current_fn in target_fn_set or any(
-                tf in current_fn or current_fn in tf for tf in target_fn_set
-            )
-            for op, mut_line in _try_mutate_line(line):
-                if mut_line != line:
-                    pool.append(
-                        Mutant(
-                            mutant_id=f"{task.task_id}_L{idx}_{op.lower()}",
-                            task_id=task.task_id,
-                            target_file=task.target_file,
-                            line_no=idx,
-                            operator=op,
-                            enclosing_function=current_fn,
-                            original_line=line.strip(),
-                            mutated_line=mut_line.strip(),
-                            in_target_function=is_target,
-                        )
+            if covered_set is None or idx in covered_set:
+                if partition == "all" or classify_line_partition(task.task_id, idx) == partition:
+                    is_target = current_fn in target_fn_set or any(
+                        tf in current_fn or current_fn in tf for tf in target_fn_set
                     )
+                    for op, mut_line in _try_mutate_line(line):
+                        if mut_line != line:
+                            pool.append(
+                                Mutant(
+                                    mutant_id=f"{task.task_id}_L{idx}_{op.lower()}",
+                                    task_id=task.task_id,
+                                    target_file=task.target_file,
+                                    line_no=idx,
+                                    operator=op,
+                                    enclosing_function=current_fn,
+                                    original_line=line.strip(),
+                                    mutated_line=mut_line.strip(),
+                                    in_target_function=is_target,
+                                )
+                            )
 
         brace_depth = max(0, brace_depth + open_braces - close_braces)
         if brace_depth == 0:
@@ -328,14 +462,16 @@ def generate_mutants(
     # Greedy diversity rounds
     while len(selected) < max_mutants:
         best_cand: Optional[Mutant] = None
-        best_score: Tuple[int, int, int, int] = (999, 999, 999, 999)
+        best_score: Tuple[int, int, int, int, int] = (999, 999, 999, 999, 999999)
         for m in ordered:
             if m.line_no in used_lines:
                 continue
+            op_prio = DEV_PROBE_OP_PRIORITY.get(m.operator, 50) if prioritize_hard_ops else 0
             score = (
                 0 if m.in_target_function else 1,
                 used_ops_count.get(m.operator, 0),
                 used_fns_count.get(m.enclosing_function, 0),
+                op_prio,
                 m.line_no,
             )
             if score < best_score:
@@ -374,6 +510,148 @@ def apply_mutant_to_text(source_text: str, mutant: Mutant) -> str:
 MutantEvalFn = Callable[[KUnitTask, str, Path], EvalResult]
 
 
+@dataclasses.dataclass
+class MutationProbeResult:
+    """In-loop Stage 2 mutation feedback strictly using `dev` partition mutants."""
+
+    task_id: str
+    partition: str = "dev"
+    mutants_tested: int = 0
+    mutants_killed: int = 0
+    mutants_survived: int = 0
+    mutants_uncompilable: int = 0
+    dev_mutation_score_pct: float = 0.0
+    surviving_mutants: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    killed_mutants: List[str] = dataclasses.field(default_factory=list)
+    elapsed_seconds: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+def probe_dev_mutants(
+    task: KUnitTask,
+    test_code: str,
+    kernel_dir: Path,
+    build_dir: Path,
+    covered_lines: Optional[Iterable[int]] = None,
+    max_mutants: int = 3,
+    jobs: Optional[int] = None,
+    timeout_sec: int = 45,
+    evaluator_fn: Optional[MutantEvalFn] = None,
+) -> MutationProbeResult:
+    """Probe a passing candidate test against strictly isolated `dev` partition mutants.
+
+    Never touches `heldout` partition lines so final blind evaluation remains 100% leak-free.
+    Always restores original driver bytes and cleans mutated `.o` in `finally`.
+    """
+    t0 = time.monotonic()
+    kernel_dir = Path(kernel_dir).resolve()
+    build_dir = Path(build_dir).resolve()
+    target_path = kernel_dir / task.target_file
+    if not target_path.exists():
+        raise FileNotFoundError(f"Target driver source not found: {target_path}")
+
+    original_bytes = target_path.read_bytes()
+    original_text = original_bytes.decode("utf-8", errors="replace")
+
+    mutants = generate_mutants(
+        original_text,
+        task,
+        max_mutants=max_mutants,
+        partition="dev",
+        covered_lines=covered_lines,
+        prioritize_hard_ops=True,
+    )
+    # Fallback: if covered_lines yielded 0 dev mutants (e.g. tiny file), try all dev-partition lines
+    if not mutants and covered_lines is not None:
+        mutants = generate_mutants(
+            original_text,
+            task,
+            max_mutants=max_mutants,
+            partition="dev",
+            covered_lines=None,
+            prioritize_hard_ops=True,
+        )
+
+    if not mutants:
+        return MutationProbeResult(
+            task_id=task.task_id,
+            partition="dev",
+            elapsed_seconds=round(time.monotonic() - t0, 2),
+        )
+
+    def _run_eval() -> EvalResult:
+        if evaluator_fn is not None:
+            return evaluator_fn(task, test_code, target_path)
+        return evaluate_candidate(
+            task=task,
+            test_code=test_code,
+            kernel_dir=kernel_dir,
+            build_dir=build_dir,
+            jobs=jobs,
+            timeout_sec=timeout_sec,
+            subtract_boot_baseline=False,
+            collect_coverage=False,
+        )
+
+    killed = 0
+    survived = 0
+    uncompilable = 0
+    surviving_details: List[Dict[str, Any]] = []
+    killed_ids: List[str] = []
+
+    try:
+        for m in mutants:
+            mutated_text = apply_mutant_to_text(original_text, m)
+            target_path.write_text(mutated_text, encoding="utf-8")
+            now = time.time() + 1.0
+            os.utime(target_path, (now, now))
+
+            ev = _run_eval()
+            if not ev.compiled:
+                uncompilable += 1
+            elif not ev.kunit_passed or ev.kernel_panic or ev.sanitizer_error:
+                killed += 1
+                killed_ids.append(m.mutant_id)
+            else:
+                survived += 1
+                surviving_details.append(
+                    {
+                        "mutant_id": m.mutant_id,
+                        "operator": m.operator,
+                        "line_no": m.line_no,
+                        "enclosing_function": m.enclosing_function,
+                        "original_line": m.original_line,
+                        "mutated_line": m.mutated_line,
+                        "assertion_hint": OPERATOR_HINTS.get(
+                            m.operator,
+                            "Add an exact assertion distinguishing the original and mutated driver behavior.",
+                        ),
+                    }
+                )
+    finally:
+        target_path.write_bytes(original_bytes)
+        now = time.time() + 2.0
+        os.utime(target_path, (now, now))
+        (build_dir / task.target_obj).unlink(missing_ok=True)
+
+    valid = killed + survived
+    score = round((killed / valid) * 100.0, 2) if valid > 0 else 100.0
+    return MutationProbeResult(
+        task_id=task.task_id,
+        partition="dev",
+        mutants_tested=len(mutants),
+        mutants_killed=killed,
+        mutants_survived=survived,
+        mutants_uncompilable=uncompilable,
+        dev_mutation_score_pct=score,
+        surviving_mutants=surviving_details,
+        killed_mutants=killed_ids,
+        elapsed_seconds=round(time.monotonic() - t0, 2),
+    )
+
+
 def evaluate_task_mutations(
     task: KUnitTask,
     suite_codes: Dict[str, str],
@@ -383,6 +661,7 @@ def evaluate_task_mutations(
     jobs: Optional[int] = None,
     timeout_sec: int = 40,
     evaluator_fn: Optional[MutantEvalFn] = None,
+    partition: str = "all",
 ) -> TaskMutationResult:
     """Evaluate one or more named test suites on identical deterministic mutants for one task."""
     kernel_dir = Path(kernel_dir).resolve()
@@ -393,7 +672,7 @@ def evaluate_task_mutations(
 
     original_bytes = target_path.read_bytes()
     original_text = original_bytes.decode("utf-8", errors="replace")
-    mutants = generate_mutants(original_text, task, max_mutants=max_mutants)
+    mutants = generate_mutants(original_text, task, max_mutants=max_mutants, partition=partition)
 
     def _run_eval(code: str) -> EvalResult:
         if evaluator_fn is not None:
@@ -639,6 +918,7 @@ def run_mutation_benchmark(
     timeout_sec: int = 40,
     resume: bool = True,
     evaluator_fn: Optional[MutantEvalFn] = None,
+    partition: str = "all",
 ) -> Dict[str, Any]:
     """Run mutation testing across tasks comparing multiple named test-suite directories."""
     output_dir = Path(output_dir)
@@ -681,6 +961,7 @@ def run_mutation_benchmark(
             jobs=jobs,
             timeout_sec=timeout_sec,
             evaluator_fn=evaluator_fn,
+            partition=partition,
         )
         cache_path.write_text(
             json.dumps(tr.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
@@ -743,6 +1024,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Named test directory in `name=/path/to/tests` format (repeatable).",
     )
     parser.add_argument("--max-mutants", type=int, default=5)
+    parser.add_argument(
+        "--partition",
+        choices=["all", "dev", "heldout"],
+        default="all",
+        help="Mutant line partition: 'all' (v1.0 default), 'dev' (in-loop), or 'heldout' (blind eval).",
+    )
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=40)
     parser.add_argument("--task-ids", default=None)
@@ -774,6 +1061,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         jobs=args.jobs,
         timeout_sec=args.timeout,
         resume=not args.no_resume,
+        partition=args.partition,
     )
     return 0
 

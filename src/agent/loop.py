@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -15,6 +16,7 @@ from src.agent.protocol import (
     strip_reasoning_tags,
 )
 from src.benchmark.evaluate_kunit import EvalResult, evaluate_candidate
+from src.benchmark.mutation_eval import MutantEvalFn
 from src.benchmark.tasks import KUnitTask
 from src.prompts.kunit_prompts import (
     BASELINE_SYSTEM_PROMPT,
@@ -68,6 +70,8 @@ class TaskRunResult:
     trajectory: List[TurnRecord] = dataclasses.field(default_factory=list)
     system_prompt: str = ""
     initial_user_prompt: str = ""
+    mutation_probes_used: int = 0
+    dev_mutation_score_pct: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
@@ -250,8 +254,12 @@ def run_agent_on_task(
     include_driver_guide: bool = True,
     coverage_target_pct: float = 75.0,
     compact_context: bool = True,
+    mutation_guided: bool = False,
+    max_mutation_probes: int = 2,
+    mutation_probe_mutants: int = 3,
+    mutant_evaluator_fn: Optional[MutantEvalFn] = None,
 ) -> TaskRunResult:
-    """Multi-turn ReAct KUnit Agent with read/search/write_and_run tools, self-repair & coverage boost."""
+    """Multi-turn ReAct KUnit Agent (v3 coverage-guided; v4 adds Stage 2 mutation-guided refinement)."""
     t0 = time.monotonic()
     toolbox = KernelToolBox(
         task=task,
@@ -261,9 +269,15 @@ def run_agent_on_task(
         jobs=jobs,
         timeout_sec=timeout_sec,
         evaluator_fn=evaluator_fn,
+        enable_mutation_probe=mutation_guided,
+        mutant_evaluator_fn=mutant_evaluator_fn,
+        coverage_target_pct=coverage_target_pct,
     )
 
-    system_prompt = get_agent_system_prompt(include_driver_guide=include_driver_guide)
+    system_prompt = get_agent_system_prompt(
+        include_driver_guide=include_driver_guide,
+        mutation_guided=mutation_guided,
+    )
     initial_prompt = build_agent_initial_prompt(task, Path(kernel_dir), max_turns=max_turns)
     messages: List[Dict[str, str]] = [{"role": "user", "content": initial_prompt}]
     trajectory: List[TurnRecord] = []
@@ -440,6 +454,72 @@ def run_agent_on_task(
                     )
                 continue
 
+            # Guardrail 4 (Agent v4): Stage 2 Mutation-Guided Assertion Hardening (strictly Dev Mutants!)
+            if (
+                mutation_guided
+                and max_mutation_probes > 0
+                and toolbox.mutation_probe_count < max_mutation_probes
+                and remaining >= 2
+                and best_so_far is not None
+                and best_so_far.kunit_passed
+                and not best_so_far.sanitizer_error
+                and toolbox.best_code
+                and toolbox.last_probed_code != toolbox.best_code
+            ):
+                if verbose:
+                    print(
+                        f"  [{task.task_id}] Turn {turn}/{max_turns}: Stage 2 probing up to "
+                        f"{mutation_probe_mutants} dev-partition mutants..."
+                    )
+                probe_res = toolbox.run_dev_mutation_probe(max_mutants=mutation_probe_mutants)
+                if probe_res is not None and probe_res.mutants_survived > 0:
+                    survivors_json = json.dumps(
+                        probe_res.surviving_mutants, indent=2, ensure_ascii=False
+                    )
+                    obs = (
+                        f"MUTATION HARDENING OPPORTUNITY (Stage 2, probe {toolbox.mutation_probe_count}/{max_mutation_probes}): "
+                        f"Your suite passed ({best_so_far.tests_passed}/{best_so_far.tests_run}), "
+                        f"killing {probe_res.mutants_killed}/{probe_res.mutants_killed + probe_res.mutants_survived} "
+                        f"dev-partition mutants ({probe_res.dev_mutation_score_pct}%), "
+                        f"but {probe_res.mutants_survived} realistic driver fault(s) SURVIVED undetected!\n"
+                        "Keep ALL existing passing tests and add strong, exact assertions (especially boundary values "
+                        "`limit - 1 / limit / limit + 1`, exact negative errnos, and exact register bits) via "
+                        f"`write_and_run_test` so these faults fail the test suite while the real driver still passes 100%:\n"
+                        f"{survivors_json}"
+                    )
+                    trajectory.append(
+                        TurnRecord(
+                            turn=turn,
+                            thought=parsed.thought,
+                            action="finish_rejected_surviving_mutants",
+                            args_summary={
+                                "dev_mutation_score_pct": probe_res.dev_mutation_score_pct,
+                                "survived": probe_res.mutants_survived,
+                                "killed": probe_res.mutants_killed,
+                            },
+                            observation=obs,
+                            llm_latency_seconds=resp.latency_seconds,
+                            total_tokens=resp.total_tokens,
+                            raw_output_preview=raw_preview,
+                            raw_output=clean_turn_text,
+                            reasoning_text=reasoning_text,
+                        )
+                    )
+                    messages.append({"role": "assistant", "content": clean_turn_text})
+                    messages.append({"role": "user", "content": f"{obs}\n\n[Turns remaining: {remaining}]"})
+                    if verbose:
+                        print(
+                            f"  [{task.task_id}] Turn {turn}/{max_turns}: finish nudged by mutation probe "
+                            f"(killed {probe_res.mutants_killed}/{probe_res.mutants_killed + probe_res.mutants_survived}, "
+                            f"{probe_res.mutants_survived} survived)"
+                        )
+                    continue
+                elif probe_res is not None and verbose:
+                    print(
+                        f"  [{task.task_id}] Turn {turn}/{max_turns}: Stage 2 dev mutants 100% killed "
+                        f"({probe_res.mutants_killed}/{probe_res.mutants_tested}) — accepting finish!"
+                    )
+
             summary = str(parsed.args.get("summary", "Agent finished."))
             trajectory.append(
                 TurnRecord(
@@ -555,4 +635,10 @@ def run_agent_on_task(
         trajectory=trajectory,
         system_prompt=system_prompt,
         initial_user_prompt=initial_prompt,
+        mutation_probes_used=toolbox.mutation_probe_count,
+        dev_mutation_score_pct=(
+            toolbox.latest_mutation_probe.dev_mutation_score_pct
+            if toolbox.latest_mutation_probe is not None
+            else None
+        ),
     )
