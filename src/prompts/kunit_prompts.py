@@ -116,14 +116,14 @@ def _read_numbered_preview(kernel_dir: Path, rel_path: str, max_lines: int) -> s
 
 
 def _build_target_function_index(
-    kernel_dir: Path, rel_path: str, target_functions: List[str]
+    kernel_dir: Path, rel_path: str, target_functions: List[str], preview_cap: int = 700
 ) -> str:
     """Locate approximate definition lines of target functions in large driver C files."""
     full = kernel_dir / rel_path
     if not full.exists():
         return ""
     lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
-    if len(lines) <= 450:
+    if len(lines) <= preview_cap:
         return ""
     hits: List[str] = []
     for fn in target_functions:
@@ -147,6 +147,22 @@ def _build_target_function_index(
     return "### Target Function Line Index (jump directly with `read_file`)\n" + "\n".join(hits) + "\n\n"
 
 
+def _build_integration_mode_instructions(task: KUnitTask) -> str:
+    if task.integration_mode == "in_file_include":
+        return (
+            "- **Integration mode**: `in_file_include` — your test file will be `#include`d at the very end "
+            f"of `{task.target_file}` (as `agent_kunit_inline.c`). You have **direct access to `static` functions, "
+            "file-private structs, macros, and already-included headers** inside the target driver!\n"
+            "  - Prefix your helper functions/globals with `agent_kunit_` to avoid symbol name collisions.\n"
+            "  - Still `#include <kunit/test.h>` and register `kunit_test_suite(<suite>);`, but omit duplicate "
+            "`MODULE_LICENSE(...)` if the target file already declares it."
+        )
+    return (
+        "- **Integration mode**: `standalone` — compiled separately in `drivers/kunit_agent_slot/agent_test.c`. "
+        "Include public headers and call only exported/non-static symbols."
+    )
+
+
 def build_baseline_prompt(task: KUnitTask, kernel_dir: Path, max_source_lines: int = 450) -> str:
     """Build single-shot prompt for the Baseline (no tools, no retries)."""
     headers_str = ", ".join(f"`<{h}>`" for h in task.headers)
@@ -154,9 +170,10 @@ def build_baseline_prompt(task: KUnitTask, kernel_dir: Path, max_source_lines: i
     ns_note = (
         f"\n- Required module namespaces: "
         + ", ".join(f"`MODULE_IMPORT_NS({ns});`" for ns in task.module_import_ns)
-        if task.module_import_ns
+        if task.module_import_ns and task.integration_mode != "in_file_include"
         else ""
     )
+    mode_note = _build_integration_mode_instructions(task)
     source_block = _read_numbered_preview(kernel_dir, task.target_file, max_source_lines)
 
     # Also include tiny public headers if they are short (<= 90 lines) so baseline is fair
@@ -176,9 +193,10 @@ def build_baseline_prompt(task: KUnitTask, kernel_dir: Path, max_source_lines: i
 ### Task Specification
 - Task ID: `{task.task_id}` (tier: `{task.tier}`, subsystem: `{task.subsystem}`)
 - Target source file: `{task.target_file}` ({task.source_lines} lines)
+{mode_note}
 - Key headers: {headers_str}
-- Target exported functions to test: {funcs_str}{ns_note}
-- Goal: Maximize line & branch coverage on `{task.target_file}` with accurate assertions covering normal cases, edge cases, and error paths.
+- Target functions to test: {funcs_str}{ns_note}
+- Goal: Maximize line & branch coverage on `{task.target_file}` (especially the target functions) with accurate assertions covering normal cases, edge cases, and error paths.
 
 {source_block}{header_section}
 
@@ -192,19 +210,23 @@ def build_agent_initial_prompt(task: KUnitTask, kernel_dir: Path, max_turns: int
     ns_note = (
         "\n- **Required module namespaces**: "
         + ", ".join(f"`MODULE_IMPORT_NS({ns});`" for ns in task.module_import_ns)
-        if task.module_import_ns
+        if task.module_import_ns and task.integration_mode != "in_file_include"
         else ""
     )
+    mode_note = _build_integration_mode_instructions(task)
 
-    # Inline up to 450 lines (covers all Easy & most Medium files completely on Turn 0);
+    # Inline up to 700 lines (covers Easy, Medium, and most real peripheral drivers completely on Turn 0);
     # for larger files, also attach a Target Function Line Index so Agent jumps straight to functions.
-    preview_cap = 450
+    preview_cap = 700
     source_block = _read_numbered_preview(kernel_dir, task.target_file, preview_cap)
-    fn_index = _build_target_function_index(kernel_dir, task.target_file, task.target_functions)
+    fn_index = _build_target_function_index(
+        kernel_dir, task.target_file, task.target_functions, preview_cap=450
+    )
 
     return f"""## Assigned KUnit Task
 - **Task ID**: `{task.task_id}` (tier: `{task.tier}`, subsystem: `{task.subsystem}`)
 - **Target file**: `{task.target_file}` ({task.source_lines} lines)
+{mode_note}
 - **Relevant headers**: {headers_str}
 - **Target functions to test**: {funcs_str}{ns_note}
 - **Turn budget**: `{max_turns}` turns total. Prefer 1-turn `write_and_run_test` so you can write your first test by Turn 3–4 and iterate to 100% pass + high coverage!

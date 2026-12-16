@@ -27,6 +27,7 @@ import argparse
 import dataclasses
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -52,6 +53,27 @@ DEFAULT_BASE_CONFIG = REPO_ROOT / "configs" / "phase1_base.kunitconfig"
 
 SLOT_REL_DIR = Path("drivers/kunit_agent_slot")
 GCOV_MARKER = "# LINUX_DRIVER_AGENT_GCOV"
+INLINE_TEST_FILENAME = "agent_kunit_inline.c"
+INLINE_HOOK_MARKER = "/* LINUX_DRIVER_AGENT_INLINE_KUNIT_HOOK */"
+
+KASAN_KCONFIG_LINES = [
+    "CONFIG_KASAN=y",
+    "CONFIG_KASAN_GENERIC=y",
+    "CONFIG_KASAN_INLINE=y",
+]
+
+UBSAN_KCONFIG_LINES = [
+    "CONFIG_UBSAN=y",
+    "CONFIG_UBSAN_BOUNDS=y",
+    "CONFIG_UBSAN_SHIFT=y",
+]
+
+IDLE_SLOT_TEST_C = """// SPDX-License-Identifier: GPL-2.0
+/* Idle placeholder while an in_file_include KUnit test is active. */
+#include <linux/compiler_attributes.h>
+
+static int __maybe_unused agent_slot_idle_placeholder;
+"""
 
 SLOT_KCONFIG = """# SPDX-License-Identifier: GPL-2.0
 config KUNIT_AGENT_SLOT
@@ -62,9 +84,17 @@ config KUNIT_AGENT_SLOT
 \tselect RTC_LIB
 \tselect REGMAP
 \tselect REGMAP_RAM
+\tselect REGMAP_I2C if I2C
 \tselect USB_COMMON
 \tselect DRM_KMS_HELPER if DRM
+\tselect DRM_BUDDY if DRM
 \tselect IIO_GTS_HELPER if IIO
+\tselect GPIO_REGMAP if GPIOLIB
+\tselect INPUT_MATRIXKMAP if INPUT
+\tselect INPUT_SPARSEKMAP if INPUT
+\tselect INPUT_FF_MEMLESS if INPUT
+\tselect SPI_MEM if SPI
+\tselect PHYLIB if NETDEVICES
 \thelp
 \t  Permanent evaluation slot used by Linux-Driver-Agent to compile
 \t  and execute candidate KUnit driver tests incrementally.
@@ -177,12 +207,19 @@ class EvalResult:
     tests_failed: int = 0
     tests_skipped: int = 0
     kernel_panic: bool = False
+    sanitizer_error: bool = False
     line_coverage_pct: float = 0.0
     lines_covered: int = 0
     lines_total: int = 0
     branch_coverage_pct: float = 0.0
     branches_covered: int = 0
     branches_total: int = 0
+    target_line_coverage_pct: float = 0.0
+    target_lines_covered: int = 0
+    target_lines_total: int = 0
+    target_branch_coverage_pct: float = 0.0
+    target_branches_covered: int = 0
+    target_branches_total: int = 0
     coverage_tool: str = "none"
     gcov_exported: bool = False
     build_seconds: float = 0.0
@@ -191,8 +228,11 @@ class EvalResult:
     failed_cases: List[str] = dataclasses.field(default_factory=list)
     failure_diagnostics: List[str] = dataclasses.field(default_factory=list)
     panic_lines: List[str] = dataclasses.field(default_factory=list)
+    sanitizer_lines: List[str] = dataclasses.field(default_factory=list)
     covered_lines: List[int] = dataclasses.field(default_factory=list)
     uncovered_lines: List[int] = dataclasses.field(default_factory=list)
+    target_uncovered_lines: List[int] = dataclasses.field(default_factory=list)
+    function_coverage: Dict[str, Dict[str, Any]] = dataclasses.field(default_factory=dict)
     notes: List[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -371,12 +411,133 @@ def _detect_lcov_major_version() -> int:
     return 1
 
 
+def sanitize_inline_test_code(test_code: str, target_source: str) -> str:
+    """Prevent duplicate MODULE_* macro conflicts when #include-ing tests into target_file.
+
+    Preserves exact 1-to-1 line numbering so GCC/KUnit diagnostics map directly back to lines.
+    """
+    existing_macros = set()
+    for macro in ("MODULE_LICENSE", "MODULE_AUTHOR", "MODULE_DESCRIPTION"):
+        if re.search(rf"\b{macro}\s*\(", target_source):
+            existing_macros.add(macro)
+
+    existing_ns = set(
+        re.findall(r'\bMODULE_IMPORT_NS\s*\(\s*"?([a-zA-Z0-9_]+)"?\s*\)', target_source)
+    )
+
+    out_lines: List[str] = []
+    for line in test_code.splitlines():
+        replaced = False
+        for macro in existing_macros:
+            if re.match(rf"^\s*{macro}\s*\(", line):
+                out_lines.append(
+                    f"/* stripped duplicate {macro} (already present in target driver) */"
+                )
+                replaced = True
+                break
+        if replaced:
+            continue
+        ns_m = re.match(r'^\s*MODULE_IMPORT_NS\s*\(\s*"?([a-zA-Z0-9_]+)"?\s*\)\s*;?', line)
+        if ns_m and ns_m.group(1) in existing_ns:
+            out_lines.append(
+                f"/* stripped duplicate MODULE_IMPORT_NS({ns_m.group(1)}) */"
+            )
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + ("\n" if test_code.endswith("\n") or out_lines else "")
+
+
+def mount_inline_kunit_test(target_path: Path, test_code: str) -> Tuple[bytes, Path]:
+    """Attach an in-file #include KUnit test at the very end of target_path without shifting line numbers."""
+    original_bytes = target_path.read_bytes()
+    original_text = original_bytes.decode("utf-8", errors="replace")
+
+    sanitized_test = sanitize_inline_test_code(test_code, original_text)
+    inline_path = target_path.parent / INLINE_TEST_FILENAME
+    inline_path.write_text(sanitized_test, encoding="utf-8")
+
+    trailer = f'\n{INLINE_HOOK_MARKER}\n#include "{INLINE_TEST_FILENAME}"\n'
+    sep = "" if original_text.endswith("\n") else "\n"
+    target_path.write_text(original_text + sep + trailer, encoding="utf-8")
+    now = time.time() + 1.0
+    os.utime(target_path, (now, now))
+    return original_bytes, inline_path
+
+
+def unmount_inline_kunit_test(
+    target_path: Path,
+    original_bytes: bytes,
+    inline_path: Path,
+    target_obj_path: Optional[Path] = None,
+) -> None:
+    """Atomically restore target_path byte-for-byte and remove inline test + compiled object."""
+    target_path.write_bytes(original_bytes)
+    now = time.time() + 2.0
+    os.utime(target_path, (now, now))
+    inline_path.unlink(missing_ok=True)
+    if target_obj_path is not None:
+        target_obj_path.unlink(missing_ok=True)
+
+
+def build_effective_kunitconfig(
+    base_config: Path,
+    extra_kconfig: Optional[List[str]] = None,
+    enable_kasan: bool = False,
+    enable_ubsan: bool = False,
+) -> str:
+    """Merge base kunitconfig with extra CONFIG_* entries and optional KASAN/UBSAN flags."""
+    base_text = base_config.read_text(encoding="utf-8")
+    existing_keys = set()
+    for raw in base_text.splitlines():
+        s = raw.strip()
+        if s.startswith("CONFIG_") and "=" in s:
+            existing_keys.add(s.split("=", 1)[0].strip())
+
+    additions: List[str] = []
+    extra_pool: List[str] = list(extra_kconfig or [])
+    if enable_kasan:
+        extra_pool.extend(KASAN_KCONFIG_LINES)
+    if enable_ubsan:
+        extra_pool.extend(UBSAN_KCONFIG_LINES)
+
+    for entry in extra_pool:
+        clean = entry.strip()
+        if not clean or clean.startswith("#"):
+            continue
+        key = clean.split("=", 1)[0].strip() if "=" in clean else clean
+        if key not in existing_keys:
+            additions.append(clean)
+            existing_keys.add(key)
+
+    if not additions:
+        return base_text
+    return base_text.rstrip() + "\n\n# Dynamically added options (v1.1+)\n" + "\n".join(additions) + "\n"
+
+
+def _extract_target_function_spans(
+    kernel_dir: Path, task: KUnitTask
+) -> Optional[Dict[str, Tuple[int, int]]]:
+    """Compute exact 1-based [start_line, end_line] ranges for task.target_functions."""
+    if not task.target_functions:
+        return None
+    target_path = kernel_dir / task.target_file
+    if not target_path.exists():
+        return None
+    from src.tools.driver_analyzer import extract_c_functions
+
+    spans = extract_c_functions(target_path.read_text(encoding="utf-8", errors="replace"))
+    wanted = set(task.target_functions)
+    mapping = {fn.name: (fn.start_line, fn.end_line) for fn in spans if fn.name in wanted}
+    return mapping or None
+
+
 def _extract_coverage_for_target(
     kernel_dir: Path,
     build_dir: Path,
     gcov_export_dir: Path,
     task: KUnitTask,
     baseline_lines: Optional[List[int]] = None,
+    target_function_spans: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> Tuple[CoverageResult, bool]:
     """Pair exported `.gcda` with build-dir `.gcno` and compute line/branch coverage."""
     obj_rel = Path(task.target_obj)
@@ -440,6 +601,7 @@ def _extract_coverage_for_target(
                         info_path.read_text(encoding="utf-8", errors="ignore"),
                         task.target_file,
                         baseline_covered_lines=baseline_lines,
+                        target_function_spans=target_function_spans,
                     )
                     if cov.lines_total > 0:
                         return cov, True
@@ -461,6 +623,7 @@ def _extract_coverage_for_target(
                         gcov_file.read_text(encoding="utf-8", errors="ignore"),
                         task.target_file,
                         baseline_covered_lines=baseline_lines,
+                        target_function_spans=target_function_spans,
                     )
                     if cov.lines_total > 0:
                         return cov, True
@@ -479,6 +642,7 @@ def run_qemu_with_gcov(
     gcov_export_dir: Path,
     filter_glob: Optional[str] = None,
     timeout_sec: int = 90,
+    mem_mb: int = 1024,
 ) -> Tuple[str, float, bool]:
     """Boot compiled x86_64 KUnit bzImage in QEMU with virtio-9p gcov extraction."""
     append_parts = ["console=ttyS0", "kunit.enable=1", "rdinit=/init"]
@@ -489,7 +653,7 @@ def run_qemu_with_gcov(
         "qemu-system-x86_64",
         "-nodefaults",
         "-m",
-        "1024",
+        str(mem_mb),
         "-kernel",
         str(bzimage),
         "-initrd",
@@ -527,6 +691,9 @@ def prepare_environment(
     tasks_path: Path = DEFAULT_TASKS_PATH,
     jobs: Optional[int] = None,
     capture_baseline: bool = True,
+    enable_kasan: bool = False,
+    enable_ubsan: bool = False,
+    extra_kconfig: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """One-time base setup: slot install, targeted gcov, BusyBox initramfs, base bzImage."""
     kernel_dir = kernel_dir.resolve()
@@ -547,13 +714,28 @@ def prepare_environment(
     print(f"[prepare] 3/5 Building BusyBox 9p initramfs -> {initramfs_path} ...")
     build_gcov_initramfs(initramfs_path)
 
-    print(f"[prepare] 4/5 Running kunit.py config (--arch=x86_64) with {base_config.name} ...")
+    effective_cfg_path = build_dir / "effective.kunitconfig"
+    effective_cfg_text = build_effective_kunitconfig(
+        base_config=base_config.resolve(),
+        extra_kconfig=extra_kconfig,
+        enable_kasan=enable_kasan,
+        enable_ubsan=enable_ubsan,
+    )
+    effective_cfg_path.write_text(effective_cfg_text, encoding="utf-8")
+
+    san_label = []
+    if enable_kasan:
+        san_label.append("KASAN")
+    if enable_ubsan:
+        san_label.append("UBSAN")
+    san_suffix = f" [{'+'.join(san_label)}]" if san_label else ""
+    print(f"[prepare] 4/5 Running kunit.py config (--arch=x86_64) with {base_config.name}{san_suffix} ...")
     cfg_cmd = [
         "./tools/testing/kunit/kunit.py",
         "config",
         "--arch=x86_64",
         f"--build_dir={build_dir}",
-        f"--kunitconfig={base_config.resolve()}",
+        f"--kunitconfig={effective_cfg_path}",
     ]
     cfg_proc = _run_cmd(cfg_cmd, cwd=kernel_dir)
     if cfg_proc.returncode != 0:
@@ -571,13 +753,16 @@ def prepare_environment(
             + "\n".join(errs or bld_proc.stdout.splitlines()[-30:])
         )
 
+    qemu_mem_mb = 2048 if enable_kasan else 1024
     baseline_path = build_dir / "boot_baseline_coverage.json"
     baseline_data: Dict[str, List[int]] = {}
     if capture_baseline:
         print("[prepare] Capturing boot-only gcov baseline (no-op test) ...")
         bzimage = build_dir / "arch" / "x86" / "boot" / "bzImage"
         with tempfile.TemporaryDirectory(prefix="gcov_boot_") as gdir:
-            out, run_sec, gcov_ok = run_qemu_with_gcov(bzimage, initramfs_path, Path(gdir))
+            out, run_sec, gcov_ok = run_qemu_with_gcov(
+                bzimage, initramfs_path, Path(gdir), mem_mb=qemu_mem_mb
+            )
             if gcov_ok:
                 for task in tasks:
                     cov, _ = _extract_coverage_for_target(
@@ -597,10 +782,22 @@ def prepare_environment(
         "initramfs": str(initramfs_path),
         "base_build_seconds": build_sec,
         "targets_instrumented": len(tasks),
+        "kasan_enabled": enable_kasan,
+        "ubsan_enabled": enable_ubsan,
         "boot_baseline_targets": list(baseline_data.keys()),
     }
     print(f"[prepare] DONE! Base kernel ready in {build_sec}s.")
     return summary
+
+
+def _detect_kasan_in_build_dir(build_dir: Path) -> bool:
+    cfg = build_dir / ".config"
+    if not cfg.exists():
+        return False
+    try:
+        return "CONFIG_KASAN=y" in cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
 
 
 def evaluate_candidate(
@@ -614,7 +811,14 @@ def evaluate_candidate(
     filter_glob: Optional[str] = None,
     collect_coverage: bool = True,
 ) -> EvalResult:
-    """Incrementally compile candidate test, boot QEMU, parse KTAP + extract gcov/lcov coverage."""
+    """Incrementally compile candidate test, boot QEMU, parse KTAP + extract gcov/lcov coverage.
+
+    Supports both:
+    - `standalone`: compiles candidate in `drivers/kunit_agent_slot/agent_test.c`
+    - `in_file_include`: temporarily mounts `#include "agent_kunit_inline.c"` at the end of
+      `task.target_file` (granting direct access to static functions & private structs) and
+      atomically restores the original driver source byte-for-byte in `finally`.
+    """
     kernel_dir = kernel_dir.resolve()
     build_dir = build_dir.resolve()
     jobs = jobs or (os.cpu_count() or 2)
@@ -634,11 +838,28 @@ def evaluate_candidate(
         all_base = json.loads(baseline_path.read_text(encoding="utf-8"))
         baseline_lines = all_base.get(task.task_id)
 
-    # Write candidate test into the permanent evaluation slot
-    agent_c.write_text(test_code, encoding="utf-8")
+    # Extract function line spans BEFORE any inline mounting so line numbers match original source
+    fn_spans = _extract_target_function_spans(kernel_dir, task) if collect_coverage else None
+
+    is_inline = task.integration_mode == "in_file_include"
+    target_path = kernel_dir / task.target_file
+    original_target_bytes: Optional[bytes] = None
+    inline_test_path: Optional[Path] = None
+
+    if is_inline:
+        if not target_path.exists():
+            raise FileNotFoundError(f"Target driver source not found: {target_path}")
+        # Silence the standalone noop slot so QEMU runs ONLY the inline driver test suite
+        agent_c.write_text(IDLE_SLOT_TEST_C, encoding="utf-8")
+        original_target_bytes, inline_test_path = mount_inline_kunit_test(target_path, test_code)
+    else:
+        # Write candidate test into the permanent standalone evaluation slot
+        agent_c.write_text(test_code, encoding="utf-8")
+
+    qemu_mem_mb = 2048 if _detect_kasan_in_build_dir(build_dir) else 1024
 
     try:
-        # 1. Incremental build (only recompiles agent_test.c + relinks bzImage)
+        # 1. Incremental build (only recompiles agent_test.c or target_file.c + relinks bzImage)
         t0 = time.monotonic()
         bld_cmd = ["make", "ARCH=x86_64", f"O={build_dir}", f"-j{jobs}", "bzImage"]
         bld_proc = _run_cmd(bld_cmd, cwd=kernel_dir)
@@ -664,6 +885,7 @@ def evaluate_candidate(
                 gcov_export_dir=gcov_dir,
                 filter_glob=filter_glob,
                 timeout_sec=timeout_sec,
+                mem_mb=qemu_mem_mb,
             )
 
             ktap: KUnitParseResult = parse_ktap_output(serial_out)
@@ -676,11 +898,14 @@ def evaluate_candidate(
                     gcov_export_dir=gcov_dir,
                     task=task,
                     baseline_lines=baseline_lines,
+                    target_function_spans=fn_spans,
                 )
 
         notes: List[str] = []
         if ktap.tests_run == 0:
             notes.append("No KUnit test cases executed! Check kunit_test_suite(...) registration.")
+        if ktap.has_sanitizer_error:
+            notes.append("KASAN/UBSAN memory or undefined-behavior violation detected! Fix memory safety before finishing.")
         if not gcov_ok:
             notes.append("gcov 9p export marker not seen (check kernel panic or timeout).")
         elif not cov_exported:
@@ -696,12 +921,19 @@ def evaluate_candidate(
             tests_failed=ktap.tests_failed,
             tests_skipped=ktap.tests_skipped,
             kernel_panic=ktap.kernel_panic,
+            sanitizer_error=ktap.has_sanitizer_error,
             line_coverage_pct=cov.line_coverage_pct,
             lines_covered=cov.lines_covered,
             lines_total=cov.lines_total,
             branch_coverage_pct=cov.branch_coverage_pct,
             branches_covered=cov.branches_covered,
             branches_total=cov.branches_total,
+            target_line_coverage_pct=cov.target_line_coverage_pct,
+            target_lines_covered=cov.target_lines_covered,
+            target_lines_total=cov.target_lines_total,
+            target_branch_coverage_pct=cov.target_branch_coverage_pct,
+            target_branches_covered=cov.target_branches_covered,
+            target_branches_total=cov.target_branches_total,
             coverage_tool=cov.source_tool,
             gcov_exported=cov_exported,
             build_seconds=build_sec,
@@ -709,12 +941,22 @@ def evaluate_candidate(
             failed_cases=ktap.failed_cases,
             failure_diagnostics=ktap.failure_diagnostics,
             panic_lines=ktap.panic_lines,
+            sanitizer_lines=ktap.sanitizer_lines,
             covered_lines=cov.covered_lines,
             uncovered_lines=cov.uncovered_lines,
+            target_uncovered_lines=cov.target_uncovered_lines,
+            function_coverage=cov.function_coverage,
             notes=notes,
         )
     finally:
-        # Reset slot to clean stub so kernel tree always stays buildable
+        # ALWAYS restore original target driver source (if inline) and clean standalone slot
+        if is_inline and original_target_bytes is not None and inline_test_path is not None:
+            unmount_inline_kunit_test(
+                target_path=target_path,
+                original_bytes=original_target_bytes,
+                inline_path=inline_test_path,
+                target_obj_path=build_dir / task.target_obj,
+            )
         agent_c.write_text(STUB_AGENT_TEST_C, encoding="utf-8")
 
 
@@ -737,6 +979,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_prep.add_argument("--tasks", default=str(DEFAULT_TASKS_PATH))
     p_prep.add_argument("--jobs", type=int, default=None)
     p_prep.add_argument("--no-baseline", action="store_true")
+    p_prep.add_argument("--kasan", action="store_true", help="Enable KASAN generic inline memory sanitizer")
+    p_prep.add_argument("--ubsan", action="store_true", help="Enable UBSAN bounds/shift sanitizer")
 
     # evaluate
     p_eval = sub.add_parser("evaluate", help="Evaluate a candidate KUnit test file on a task")
@@ -780,6 +1024,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             tasks_path=Path(args.tasks),
             jobs=args.jobs,
             capture_baseline=not args.no_baseline,
+            enable_kasan=args.kasan,
+            enable_ubsan=args.ubsan,
         )
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0

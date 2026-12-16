@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 # Matches GCC/Clang error lines such as:
@@ -57,6 +57,16 @@ PANIC_PATTERNS = [
     re.compile(r"KASAN:\s+"),
 ]
 
+SANITIZER_PATTERNS = [
+    re.compile(r"\bBUG:\s+KASAN:"),
+    re.compile(r"\bKASAN:\s+(?!KernelAddressSanitizer)"),
+    re.compile(r"\bUBSAN:\s+"),
+    re.compile(r"\bBUG:\s+KFENCE:"),
+    re.compile(r"\bKFENCE:\s+"),
+]
+
+AGENT_TEST_FILENAMES = ("agent_test.c", "agent_kunit_inline.c")
+
 
 @dataclass
 class KUnitParseResult:
@@ -71,11 +81,14 @@ class KUnitParseResult:
     failure_diagnostics: List[str] = field(default_factory=list)
     kernel_panic: bool = False
     panic_lines: List[str] = field(default_factory=list)
+    has_sanitizer_error: bool = False
+    sanitizer_lines: List[str] = field(default_factory=list)
 
     @property
     def all_passed(self) -> bool:
         return (
             not self.kernel_panic
+            and not self.has_sanitizer_error
             and self.tests_run > 0
             and self.tests_failed == 0
             and self.tests_passed > 0
@@ -94,6 +107,14 @@ class CoverageResult:
     branches_covered: int = 0
     branch_coverage_pct: float = 0.0
     source_tool: str = "none"
+    target_lines_total: int = 0
+    target_lines_covered: int = 0
+    target_line_coverage_pct: float = 0.0
+    target_branches_total: int = 0
+    target_branches_covered: int = 0
+    target_branch_coverage_pct: float = 0.0
+    target_uncovered_lines: List[int] = field(default_factory=list)
+    function_coverage: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def parse_gcc_errors(build_output: str, max_errors: int = 15) -> List[str]:
@@ -116,11 +137,11 @@ def parse_gcc_errors(build_output: str, max_errors: int = 15) -> List[str]:
                 if snippet:
                     entry = f"{entry}  [{snippet}]"
             # When an error originates inside a header macro (e.g. include/kunit/test.h:773),
-            # trace forward for the `agent_test.c:LINE:COL: note: in expansion of macro ...` site!
-            if "agent_test.c" not in m.group("file"):
+            # trace forward for the `agent_test.c:LINE:COL:` or `agent_kunit_inline.c:LINE:COL:` expansion site!
+            if not any(fname in m.group("file") for fname in AGENT_TEST_FILENAMES):
                 for look in range(idx + 1, min(len(lines), idx + 22)):
                     ltxt = lines[look].strip()
-                    if "agent_test.c:" in ltxt and "note:" in ltxt:
+                    if any(f"{fname}:" in ltxt for fname in AGENT_TEST_FILENAMES) and "note:" in ltxt:
                         macro_ctx = ltxt
                         if look + 1 < len(lines) and "|" in lines[look + 1]:
                             msnip = lines[look + 1].strip()
@@ -167,12 +188,42 @@ def parse_ktap_output(raw_log: str) -> KUnitParseResult:
     res = KUnitParseResult()
     lines = raw_log.splitlines()
 
-    # Track panic/oops lines + RIP/Call Trace context so Agent knows WHICH function crashed
+    # Track panic/oops lines + KASAN/UBSAN sanitizer reports + RIP/Call Trace context
     panic_context_left = 0
+    sanitizer_context_left = 0
     for raw in lines:
         cleaned = _strip_prefix(raw).strip()
         if not cleaned:
             continue
+
+        matched_sanitizer = False
+        for spat in SANITIZER_PATTERNS:
+            if spat.search(cleaned):
+                res.has_sanitizer_error = True
+                matched_sanitizer = True
+                sanitizer_context_left = 8
+                if len(res.sanitizer_lines) < 20 and cleaned not in res.sanitizer_lines:
+                    res.sanitizer_lines.append(cleaned)
+                break
+        if not matched_sanitizer and sanitizer_context_left > 0 and len(res.sanitizer_lines) < 20:
+            if any(
+                tok in cleaned
+                for tok in (
+                    "Read of size",
+                    "Write of size",
+                    "Call Trace:",
+                    "+0x",
+                    "Allocated by",
+                    "Freed by",
+                    "shift exponent",
+                    "array-index-out-of-bounds",
+                    "signed-integer-overflow",
+                )
+            ):
+                if cleaned not in res.sanitizer_lines:
+                    res.sanitizer_lines.append(cleaned)
+            sanitizer_context_left -= 1
+
         matched_panic = False
         for pat in PANIC_PATTERNS:
             if pat.search(cleaned):
@@ -308,6 +359,7 @@ def parse_lcov_info(
     lcov_text: str,
     target_file: str,
     baseline_covered_lines: Optional[List[int]] = None,
+    target_function_spans: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> CoverageResult:
     """Parse an lcov .info tracefile and extract line & branch coverage for target_file."""
     norm_target = target_file.replace("\\", "/").lstrip("./")
@@ -348,6 +400,7 @@ def parse_lcov_info(
         branch_hits=branch_hits,
         source_tool="lcov",
         baseline_covered_lines=baseline_covered_lines,
+        target_function_spans=target_function_spans,
     )
 
 
@@ -355,6 +408,7 @@ def parse_gcov_file(
     gcov_text: str,
     target_file: str,
     baseline_covered_lines: Optional[List[int]] = None,
+    target_function_spans: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> CoverageResult:
     """Pure-Python fallback parser for `gcov -b` `.c.gcov` files (immune to lcov version quirks)."""
     norm_target = target_file.replace("\\", "/").lstrip("./")
@@ -413,6 +467,7 @@ def parse_gcov_file(
         branch_hits=branch_hits,
         source_tool="gcov",
         baseline_covered_lines=baseline_covered_lines,
+        target_function_spans=target_function_spans,
     )
 
 
@@ -422,11 +477,11 @@ def _build_coverage_result(
     branch_hits: Dict[Tuple[int, str, str], int],
     source_tool: str,
     baseline_covered_lines: Optional[List[int]] = None,
+    target_function_spans: Optional[Dict[str, Tuple[int, int]]] = None,
 ) -> CoverageResult:
     baseline_set = set(baseline_covered_lines or [])
-    covered = sorted(ln for ln, h in line_hits.items() if h > 0 and ln not in baseline_set)
-    # Note: if baseline_covered_lines is provided, we subtract boot-only lines from numerator
-    # while keeping full executable lines (excluding baseline-only lines) consistent.
+    # Note: if baseline_covered_lines is provided, exclude boot-only lines from both
+    # numerator and denominator so reported coverage reflects test-driven execution.
     if baseline_set:
         effective_lines = {ln: h for ln, h in line_hits.items() if ln not in baseline_set}
     else:
@@ -443,6 +498,59 @@ def _build_coverage_result(
         round((branches_covered / branches_total) * 100.0, 2) if branches_total > 0 else 0.0
     )
 
+    # Optional function-scoped coverage breakdown (crucial for large multi-bus drivers)
+    target_lines_total = 0
+    target_lines_covered = 0
+    target_line_pct = 0.0
+    target_branches_total = 0
+    target_branches_covered = 0
+    target_branch_pct = 0.0
+    target_uncovered: List[int] = []
+    func_cov: Dict[str, Dict[str, Any]] = {}
+
+    if target_function_spans:
+        scoped_line_set: set[int] = set()
+        for fn_name, (lo, hi) in target_function_spans.items():
+            fn_lines = {ln: h for ln, h in effective_lines.items() if lo <= ln <= hi}
+            fn_br = {k: h for k, h in branch_hits.items() if lo <= k[0] <= hi}
+            fn_ltot = len(fn_lines)
+            fn_lcov = sum(1 for h in fn_lines.values() if h > 0)
+            fn_btot = len(fn_br)
+            fn_bcov = sum(1 for h in fn_br.values() if h > 0)
+            scoped_line_set.update(fn_lines.keys())
+            func_cov[fn_name] = {
+                "start_line": lo,
+                "end_line": hi,
+                "lines_covered": fn_lcov,
+                "lines_total": fn_ltot,
+                "line_coverage_pct": round((fn_lcov / fn_ltot) * 100.0, 2) if fn_ltot > 0 else 0.0,
+                "branches_covered": fn_bcov,
+                "branches_total": fn_btot,
+                "branch_coverage_pct": round((fn_bcov / fn_btot) * 100.0, 2) if fn_btot > 0 else 0.0,
+            }
+
+        target_lines_total = len(scoped_line_set)
+        target_lines_covered = sum(1 for ln in scoped_line_set if effective_lines[ln] > 0)
+        target_uncovered = sorted(ln for ln in scoped_line_set if effective_lines[ln] == 0)
+        target_line_pct = (
+            round((target_lines_covered / target_lines_total) * 100.0, 2)
+            if target_lines_total > 0
+            else 0.0
+        )
+
+        scoped_br = [
+            h
+            for (ln, _blk, _br), h in branch_hits.items()
+            if any(lo <= ln <= hi for lo, hi in target_function_spans.values())
+        ]
+        target_branches_total = len(scoped_br)
+        target_branches_covered = sum(1 for h in scoped_br if h > 0)
+        target_branch_pct = (
+            round((target_branches_covered / target_branches_total) * 100.0, 2)
+            if target_branches_total > 0
+            else 0.0
+        )
+
     return CoverageResult(
         target_file=target_file,
         lines_total=total_lines,
@@ -454,4 +562,12 @@ def _build_coverage_result(
         branches_covered=branches_covered,
         branch_coverage_pct=branch_pct,
         source_tool=source_tool if total_lines > 0 else "none",
+        target_lines_total=target_lines_total,
+        target_lines_covered=target_lines_covered,
+        target_line_coverage_pct=target_line_pct,
+        target_branches_total=target_branches_total,
+        target_branches_covered=target_branches_covered,
+        target_branch_coverage_pct=target_branch_pct,
+        target_uncovered_lines=target_uncovered,
+        function_coverage=func_cov,
     )

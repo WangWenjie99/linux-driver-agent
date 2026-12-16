@@ -12,6 +12,7 @@ from src.agent.protocol import (
     extract_c_code_block,
     parse_agent_output,
     strip_hallucinated_continuation,
+    strip_reasoning_tags,
 )
 from src.benchmark.evaluate_kunit import EvalResult, evaluate_candidate
 from src.benchmark.tasks import KUnitTask
@@ -39,6 +40,8 @@ class TurnRecord:
     total_tokens: int = 0
     parse_error: Optional[str] = None
     raw_output_preview: str = ""
+    raw_output: str = ""
+    reasoning_text: str = ""
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TurnRecord":
@@ -63,11 +66,32 @@ class TaskRunResult:
     final_code: str = ""
     finish_reason: str = ""
     trajectory: List[TurnRecord] = dataclasses.field(default_factory=list)
+    system_prompt: str = ""
+    initial_user_prompt: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         d = dataclasses.asdict(self)
         d["eval_result"] = self.eval_result.to_dict()
         return d
+
+    def to_chat_messages(self, include_parse_errors: bool = False) -> List[Dict[str, str]]:
+        """Reconstruct lossless ChatML message list for SFT/DPO trajectory curation."""
+        msgs: List[Dict[str, str]] = []
+        if self.system_prompt:
+            msgs.append({"role": "system", "content": self.system_prompt})
+        if self.initial_user_prompt:
+            msgs.append({"role": "user", "content": self.initial_user_prompt})
+        for tr in self.trajectory:
+            if not include_parse_errors and tr.parse_error:
+                continue
+            assistant_text = tr.raw_output or tr.raw_output_preview
+            if assistant_text:
+                msgs.append({"role": "assistant", "content": assistant_text})
+            if tr.action != "finish" and tr.observation:
+                msgs.append(
+                    {"role": "user", "content": f"Tool result ({tr.action}):\n{tr.observation}"}
+                )
+        return msgs
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TaskRunResult":
@@ -82,6 +106,47 @@ class TaskRunResult:
             for item in raw_traj
         ]
         return cls(**filtered)
+
+
+def compact_old_tool_observations(
+    messages: List[Dict[str, str]],
+    keep_recent_messages: int = 4,
+    min_chars: int = 6000,
+    exempt_path: Optional[str] = None,
+) -> int:
+    """Fold bulky historical read_file/search_code observations so 7B/14B models stay within VRAM/context.
+
+    Always preserves message[0] (the initial task prompt), any read of `exempt_path`
+    (typically `task.target_file`), and the most recent turns untouched.
+    Returns the number of compacted messages.
+    """
+    compacted = 0
+    cutoff = len(messages) - keep_recent_messages
+    for idx in range(1, max(1, cutoff)):
+        msg = messages[idx]
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content", "")
+        if len(content) < min_chars:
+            continue
+        if not (
+            content.startswith("Tool result (read_file):")
+            or content.startswith("Tool result (search_code):")
+        ):
+            continue
+        if exempt_path and f"=== {exempt_path} " in content[:220]:
+            continue
+        if "[compacted earlier tool output" in content:
+            continue
+        lines = content.splitlines()
+        head = "\n".join(lines[:4])
+        tail = "\n".join(lines[-2:]) if len(lines) > 8 else ""
+        msg["content"] = (
+            f"{head}\n... [compacted earlier tool output: {len(lines)} lines, {len(content)} chars — "
+            f"re-read if needed] ...\n{tail}"
+        ).strip()
+        compacted += 1
+    return compacted
 
 
 def _summarize_args(action: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -152,6 +217,8 @@ def run_baseline_on_task(
         eval_result=eval_res,
         final_code=code,
         finish_reason=finish_reason,
+        system_prompt=BASELINE_SYSTEM_PROMPT,
+        initial_user_prompt=prompt,
         trajectory=[
             TurnRecord(
                 turn=1,
@@ -161,6 +228,9 @@ def run_baseline_on_task(
                 observation=f"compiled={eval_res.compiled}, passed={eval_res.kunit_passed}, line_cov={eval_res.line_coverage_pct}%",
                 llm_latency_seconds=resp.latency_seconds,
                 total_tokens=resp.total_tokens,
+                raw_output_preview=resp.text[:500],
+                raw_output=resp.text,
+                reasoning_text=resp.reasoning_text,
             )
         ],
     )
@@ -179,6 +249,7 @@ def run_agent_on_task(
     verbose: bool = True,
     include_driver_guide: bool = True,
     coverage_target_pct: float = 75.0,
+    compact_context: bool = True,
 ) -> TaskRunResult:
     """Multi-turn ReAct KUnit Agent with read/search/write_and_run tools, self-repair & coverage boost."""
     t0 = time.monotonic()
@@ -215,6 +286,8 @@ def run_agent_on_task(
         used_model = resp.model
         used_backend = resp.backend
 
+        _, inline_think = strip_reasoning_tags(resp.text)
+        reasoning_text = resp.reasoning_text or inline_think
         clean_turn_text = strip_hallucinated_continuation(resp.text)
         parsed = parse_agent_output(clean_turn_text)
         raw_preview = resp.text[:500]
@@ -232,6 +305,8 @@ def run_agent_on_task(
                     total_tokens=resp.total_tokens,
                     parse_error=parsed.parse_error,
                     raw_output_preview=raw_preview,
+                    raw_output=clean_turn_text,
+                    reasoning_text=reasoning_text,
                 )
             )
             messages.append({"role": "assistant", "content": clean_turn_text})
@@ -260,6 +335,8 @@ def run_agent_on_task(
                             llm_latency_seconds=resp.latency_seconds,
                             total_tokens=resp.total_tokens,
                             raw_output_preview=raw_preview,
+                            raw_output=clean_turn_text,
+                            reasoning_text=reasoning_text,
                         )
                     )
                     messages.append({"role": "assistant", "content": clean_turn_text})
@@ -286,6 +363,8 @@ def run_agent_on_task(
                         llm_latency_seconds=resp.latency_seconds,
                         total_tokens=resp.total_tokens,
                         raw_output_preview=raw_preview,
+                        raw_output=clean_turn_text,
+                        reasoning_text=reasoning_text,
                     )
                 )
                 messages.append({"role": "assistant", "content": clean_turn_text})
@@ -294,32 +373,47 @@ def run_agent_on_task(
                     print(f"  [{task.task_id}] Turn {turn}/{max_turns}: finish REJECTED (eval_count=0)")
                 continue
 
-            # Guardrail 3: Coverage-Guided Finish Nudge (at most once when coverage < target and turns remain)
+            # Guardrail 3: Coverage-Guided Finish Nudge (function-scoped when available; at most once)
             best_so_far = toolbox.best_eval
             remaining = max_turns - turn
+            best_cov_pct = (
+                best_so_far.target_line_coverage_pct
+                if (best_so_far is not None and best_so_far.target_lines_total > 0)
+                else (best_so_far.line_coverage_pct if best_so_far is not None else 0.0)
+            )
+            best_uncovered = (
+                best_so_far.target_uncovered_lines
+                if (best_so_far is not None and best_so_far.target_lines_total > 0)
+                else (best_so_far.uncovered_lines if best_so_far is not None else [])
+            )
             if (
                 coverage_target_pct > 0
                 and coverage_nudge_count < 1
                 and remaining >= 2
                 and best_so_far is not None
                 and best_so_far.kunit_passed
-                and best_so_far.line_coverage_pct < coverage_target_pct
-                and best_so_far.uncovered_lines
+                and best_cov_pct < coverage_target_pct
+                and best_uncovered
             ):
                 coverage_nudge_count += 1
                 preview_chunks = build_uncovered_source_preview(
                     kernel_dir=Path(kernel_dir),
                     target_file=task.target_file,
-                    uncovered_lines=best_so_far.uncovered_lines,
+                    uncovered_lines=best_uncovered,
                 )
                 preview_block = (
                     "\n\nUncovered source preview:\n" + "\n\n".join(preview_chunks)
                     if preview_chunks
-                    else f"\nUncovered lines sample: {best_so_far.uncovered_lines[:40]}"
+                    else f"\nUncovered lines sample: {best_uncovered[:40]}"
+                )
+                cov_label = (
+                    "target-function line coverage"
+                    if best_so_far.target_lines_total > 0
+                    else "line coverage"
                 )
                 obs = (
                     f"COVERAGE BOOST OPPORTUNITY: Your current suite passes ({best_so_far.tests_passed}/{best_so_far.tests_run}), "
-                    f"but line coverage is {best_so_far.line_coverage_pct}% (below {coverage_target_pct}%) and you still have "
+                    f"but {cov_label} is {best_cov_pct}% (below {coverage_target_pct}%) and you still have "
                     f"{remaining} turns remaining. Keep all existing passing tests and add targeted test cases covering the "
                     f"uncovered branches/error paths below using `write_and_run_test`.{preview_block}"
                 )
@@ -328,11 +422,13 @@ def run_agent_on_task(
                         turn=turn,
                         thought=parsed.thought,
                         action="finish_rejected_low_coverage",
-                        args_summary={"line_coverage_pct": best_so_far.line_coverage_pct},
+                        args_summary={"line_coverage_pct": best_cov_pct},
                         observation=obs,
                         llm_latency_seconds=resp.latency_seconds,
                         total_tokens=resp.total_tokens,
                         raw_output_preview=raw_preview,
+                        raw_output=clean_turn_text,
+                        reasoning_text=reasoning_text,
                     )
                 )
                 messages.append({"role": "assistant", "content": clean_turn_text})
@@ -340,7 +436,7 @@ def run_agent_on_task(
                 if verbose:
                     print(
                         f"  [{task.task_id}] Turn {turn}/{max_turns}: finish nudged for coverage "
-                        f"({best_so_far.line_coverage_pct}% < {coverage_target_pct}%)"
+                        f"({best_cov_pct}% < {coverage_target_pct}%)"
                     )
                 continue
 
@@ -355,6 +451,8 @@ def run_agent_on_task(
                     llm_latency_seconds=resp.latency_seconds,
                     total_tokens=resp.total_tokens,
                     raw_output_preview=raw_preview,
+                    raw_output=clean_turn_text,
+                    reasoning_text=reasoning_text,
                 )
             )
             finish_reason = "agent_finished"
@@ -378,6 +476,8 @@ def run_agent_on_task(
                 llm_latency_seconds=resp.latency_seconds,
                 total_tokens=resp.total_tokens,
                 raw_output_preview=raw_preview,
+                raw_output=clean_turn_text,
+                reasoning_text=reasoning_text,
             )
         )
 
@@ -421,6 +521,8 @@ def run_agent_on_task(
                 "so you have turns left to repair any errors and boost coverage!"
             )
         messages.append({"role": "user", "content": f"Tool result ({parsed.action}):\n{obs}{turn_hint}"})
+        if compact_context:
+            compact_old_tool_observations(messages, exempt_path=task.target_file)
 
     # Safeguard: if Agent wrote code on the very last turn without running it, evaluate now
     if unevaluated_code_pending and toolbox.latest_code:
@@ -451,4 +553,6 @@ def run_agent_on_task(
         final_code=best_code,
         finish_reason=finish_reason,
         trajectory=trajectory,
+        system_prompt=system_prompt,
+        initial_user_prompt=initial_prompt,
     )

@@ -67,16 +67,21 @@ def is_blocked_test_path(rel_path: str, task: Optional[KUnitTask] = None) -> boo
 
 def eval_rank_key(res: EvalResult) -> Tuple[int, int, int, float, int]:
     """Ranking tuple for selecting the best candidate across Agent turns."""
+    effective_cov = (
+        float(res.target_line_coverage_pct)
+        if res.target_lines_total > 0
+        else float(res.line_coverage_pct)
+    )
     return (
-        1 if res.kunit_passed else 0,
-        1 if (res.compiled and not res.kernel_panic) else 0,
+        1 if (res.kunit_passed and not res.sanitizer_error) else 0,
+        1 if (res.compiled and not res.kernel_panic and not res.sanitizer_error) else 0,
         1 if res.compiled else 0,
-        float(res.line_coverage_pct),
+        effective_cov,
         int(res.tests_passed),
     )
 
 
-AGENT_TEST_LINE_RE = re.compile(r"agent_test\.c:(\d+)")
+AGENT_TEST_LINE_RE = re.compile(r"(?:agent_test|agent_kunit_inline)\.c:(\d+)")
 
 
 def _extract_failing_code_snippets(
@@ -112,7 +117,7 @@ def _extract_failing_code_snippets(
         for i in range(lo, hi + 1):
             marker = ">>" if i == ln else "  "
             body.append(f"{marker}{i:4d}: {code_lines[i - 1]}")
-        snippets.append(f"[agent_test.c around line {ln}]\n" + "\n".join(body))
+        snippets.append(f"[candidate_test around line {ln}]\n" + "\n".join(body))
     return snippets
 
 
@@ -181,6 +186,7 @@ def format_eval_for_agent(
         "tests_failed": res.tests_failed,
         "tests_skipped": res.tests_skipped,
         "kernel_panic": res.kernel_panic,
+        "sanitizer_error": res.sanitizer_error,
         "build_seconds": res.build_seconds,
         "run_seconds": res.run_seconds,
     }
@@ -194,6 +200,18 @@ def format_eval_for_agent(
         payload["lines_covered"] = f"{res.lines_covered}/{res.lines_total}"
         payload["branch_coverage_pct"] = res.branch_coverage_pct
         payload["branches_covered"] = f"{res.branches_covered}/{res.branches_total}"
+        if res.target_lines_total > 0:
+            payload["target_line_coverage_pct"] = res.target_line_coverage_pct
+            payload["target_lines_covered"] = f"{res.target_lines_covered}/{res.target_lines_total}"
+            payload["target_branch_coverage_pct"] = res.target_branch_coverage_pct
+            payload["target_branches_covered"] = (
+                f"{res.target_branches_covered}/{res.target_branches_total}"
+            )
+            if res.function_coverage:
+                payload["function_coverage"] = {
+                    fn: f"{info['line_coverage_pct']}% ({info['lines_covered']}/{info['lines_total']})"
+                    for fn, info in res.function_coverage.items()
+                }
         if res.failed_cases:
             payload["failed_cases"] = res.failed_cases[:12]
         if res.failure_diagnostics:
@@ -203,15 +221,24 @@ def format_eval_for_agent(
                 payload["failing_test_code_snippets"] = snippets
         if res.panic_lines:
             payload["panic_lines"] = res.panic_lines[:14]
-        if res.uncovered_lines:
-            payload["uncovered_lines_sample"] = res.uncovered_lines[:40]
-            if len(res.uncovered_lines) > 40:
-                payload["uncovered_lines_total_count"] = len(res.uncovered_lines)
-            if res.kunit_passed and res.line_coverage_pct < 85.0:
+        if res.sanitizer_lines:
+            payload["sanitizer_lines"] = res.sanitizer_lines[:14]
+
+        effective_cov = (
+            res.target_line_coverage_pct if res.target_lines_total > 0 else res.line_coverage_pct
+        )
+        effective_uncovered = (
+            res.target_uncovered_lines if res.target_lines_total > 0 else res.uncovered_lines
+        )
+        if effective_uncovered:
+            payload["uncovered_lines_sample"] = effective_uncovered[:40]
+            if len(effective_uncovered) > 40:
+                payload["uncovered_lines_total_count"] = len(effective_uncovered)
+            if res.kunit_passed and effective_cov < 85.0:
                 preview = build_uncovered_source_preview(
                     kernel_dir=kernel_dir,
                     target_file=res.target_file,
-                    uncovered_lines=res.uncovered_lines,
+                    uncovered_lines=effective_uncovered,
                 )
                 if preview:
                     payload["uncovered_source_preview"] = preview
@@ -269,15 +296,18 @@ class KernelToolBox:
         """Read numbered lines from a Linux kernel source/header file or the Agent's own candidate test."""
         clean_req = (path or "").strip().replace("\\", "/").lstrip("./").lstrip("/")
         # Allow the Agent to inspect its OWN generated candidate test file reported in GCC/KTAP logs!
+        inline_rel = str(Path(self.task.target_file).parent / "agent_kunit_inline.c").replace("\\", "/")
         if clean_req in (
             "drivers/kunit_agent_slot/agent_test.c",
             "agent_test.c",
+            "agent_kunit_inline.c",
+            inline_rel,
             self.candidate_test_path.name,
         ):
             if not self.latest_code:
                 return "ERROR: you have not written a candidate test file yet."
             lines = self.latest_code.splitlines()
-            display_name = "drivers/kunit_agent_slot/agent_test.c (your candidate test)"
+            display_name = f"{clean_req} (your candidate test)"
         else:
             target, err = self._safe_kernel_path(path)
             if err:
@@ -412,11 +442,12 @@ class KernelToolBox:
             warnings.append("Missing `#include <kunit/test.h>`.")
         if "kunit_test_suite" not in cleaned:
             warnings.append("Missing `kunit_test_suite(...)` registration macro.")
-        for ns in self.task.module_import_ns:
-            if f"MODULE_IMPORT_NS({ns})" not in cleaned:
-                warnings.append(
-                    f"Target requires `MODULE_IMPORT_NS({ns});` to link exported symbols."
-                )
+        if self.task.integration_mode != "in_file_include":
+            for ns in self.task.module_import_ns:
+                if f"MODULE_IMPORT_NS({ns})" not in cleaned:
+                    warnings.append(
+                        f"Target requires `MODULE_IMPORT_NS({ns});` to link exported symbols."
+                    )
 
         line_count = len(self.latest_code.splitlines())
         msg = f"Saved candidate test ({line_count} lines) to {self.candidate_test_path.name}."

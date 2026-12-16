@@ -51,6 +51,9 @@ def _aggregate_metrics(results: List[TaskRunResult]) -> Dict[str, Any]:
             "pass_rate_pct": 0.0,
             "avg_line_coverage_pct": 0.0,
             "avg_branch_coverage_pct": 0.0,
+            "avg_target_line_coverage_pct": 0.0,
+            "avg_target_branch_coverage_pct": 0.0,
+            "sanitizer_error_count": 0,
             "avg_turns": 0.0,
             "avg_eval_calls": 0.0,
             "total_tokens": 0,
@@ -60,6 +63,31 @@ def _aggregate_metrics(results: List[TaskRunResult]) -> Dict[str, Any]:
     passed = sum(1 for r in results if r.eval_result.kunit_passed)
     avg_line = round(sum(r.eval_result.line_coverage_pct for r in results) / n, 2)
     avg_branch = round(sum(r.eval_result.branch_coverage_pct for r in results) / n, 2)
+    avg_target_line = round(
+        sum(
+            (
+                r.eval_result.target_line_coverage_pct
+                if r.eval_result.target_lines_total > 0
+                else r.eval_result.line_coverage_pct
+            )
+            for r in results
+        )
+        / n,
+        2,
+    )
+    avg_target_branch = round(
+        sum(
+            (
+                r.eval_result.target_branch_coverage_pct
+                if r.eval_result.target_branches_total > 0
+                else r.eval_result.branch_coverage_pct
+            )
+            for r in results
+        )
+        / n,
+        2,
+    )
+    sanitizer_errors = sum(1 for r in results if r.eval_result.sanitizer_error)
     avg_turns = round(sum(r.turns_used for r in results) / n, 2)
     avg_evals = round(sum(r.eval_calls for r in results) / n, 2)
     total_tokens = sum(r.total_tokens for r in results)
@@ -72,6 +100,9 @@ def _aggregate_metrics(results: List[TaskRunResult]) -> Dict[str, Any]:
         "pass_rate_pct": round((passed / n) * 100.0, 2),
         "avg_line_coverage_pct": avg_line,
         "avg_branch_coverage_pct": avg_branch,
+        "avg_target_line_coverage_pct": avg_target_line,
+        "avg_target_branch_coverage_pct": avg_target_branch,
+        "sanitizer_error_count": sanitizer_errors,
         "avg_turns": avg_turns,
         "avg_eval_calls": avg_evals,
         "total_tokens": total_tokens,

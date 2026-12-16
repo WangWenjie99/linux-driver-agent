@@ -4,9 +4,17 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![Linux 6.12](https://img.shields.io/badge/Linux-6.12%20KUnit-orange.svg)](https://www.kernel.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.0.0%20(Phase%201)-brightgreen.svg)](https://github.com/WangWenjie99/linux-driver-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.1.0%20(Bench%202.0)-brightgreen.svg)](https://github.com/WangWenjie99/linux-driver-agent/releases)
 
-> **An autonomous AI Agent closed-loop system for real Linux 6.12 kernel drivers** — reading driver C sources and headers, synthesizing KUnit unit tests with fake hardware mocks, running incremental x86_64 kernel builds in QEMU, extracting boot-baseline-adjusted `gcov/lcov` line & branch coverage via virtio-9p, iteratively self-repairing from GCC/KTAP/Panic diagnostics, and verifying real bug-catching power via automated 9-operator driver **Mutation Testing**.
+> **An autonomous AI Agent closed-loop system for real Linux 6.12 kernel drivers** — statically analyzing arbitrary driver C sources/Kconfig/Makefiles, synthesizing KUnit tests (both `standalone` and `in_file_include` for `static` private driver functions), running incremental x86_64 QEMU builds with optional **KASAN/UBSAN** sanitizers, extracting file-wide & **function-scoped** `gcov/lcov` coverage via virtio-9p, iteratively self-repairing from GCC/KTAP/Panic diagnostics, and verifying real bug-catching power via **Mutation Testing** and **real upstream Linux `6.12.y` `Fixes:` bug regressions**.
+
+### What's New in `v1.1.0`
+* **DriverKUnit-Bench 2.0 (40 Tasks across 16+ Subsystems)**: Expanded from 16 to **40 curated real Linux 6.12 driver tasks** (`datasets/tasks/driver_kunit_bench_v2.jsonl`, 8 Easy / 14 Medium / 18 Hard) adding I2C, SPI, HWMON, GPIO, PWM, HID, Input, Net/PHY, Regcache, PM QoS, IIO AFE/ADC, and DRM Buddy — including **16 upstream human-reference tasks** and **6 held-out OOD cross-subsystem tasks** (`drivers/pwm` + `drivers/hid`).
+* **Dual-Mode `in_file_include` Engine**: Directly tests `static` private driver functions and file-private structs inside real peripheral drivers (e.g., `tmp102.c`, `pwm-pca9685.c`, `ff-memless.c`) with line-preserving `MODULE_*` deduplication and guaranteed byte-for-byte source rollback.
+* **Static Driver Analyzer (`linux-driver-agent analyze`)**: Automatically resolves `Makefile` rules (including composite `mod-y` modules), transitive `Kconfig` dependencies, headers, and C function line spans to power zero-JSONL target onboarding and **function-scoped line & branch coverage**.
+* **11 Real Historical Linux `6.12.y` Bug Regressions (`linux-driver-agent regress`)**: Zero-fuzz verified single-file upstream `Fixes:` patches (`datasets/regressions_6_12/`) covering SMBus oversized transfer checks, TMP102 jiffies wraparound, IIO GTS infinite loop, PWM invalid state detection, HID use-after-free, and DRM Buddy `BUG_ON`.
+* **Real-Kernel KASAN & UBSAN Support (`prepare --kasan --ubsan`)**: Verified end-to-end in QEMU x86_64 (clean test passes; intentional 1-byte slab out-of-bounds triggers `BUG: KASAN: slab-out-of-bounds` and fails evaluation).
+* **Multi-Model & Fine-Tuning Readiness**: Added lossless full-turn trajectory storage + `to_chat_messages()` SFT export, `<think>...</think>` reasoning-tag stripping, and target-exempt context compaction (`47/47` offline unit tests passing).
 
 ---
 
@@ -79,11 +87,16 @@ flowchart LR
 linux-driver-agent/
 ├── .github/workflows/ci.yml               # Multi-version Python CI (3.10 / 3.11 / 3.12)
 ├── configs/
-│   └── phase1_base.kunitconfig            # Linux 6.12 x86_64 KUnit + gcov + virtio-9p config
+│   ├── phase1_base.kunitconfig            # v1.0 16-task base Linux 6.12 x86_64 KUnit + gcov config
+│   └── v1_1_bench2.kunitconfig            # v1.1 40-task DriverKUnit-Bench 2.0 base config (16+ subsystems)
 ├── datasets/
-│   └── tasks/phase1_kunit_tasks.jsonl     # 16-task Linux 6.12 driver benchmark (Easy / Medium / Hard)
+│   ├── regressions_6_12/                  # 11 zero-fuzz verified upstream linux-6.12.y Fixes patches
+│   └── tasks/
+│       ├── phase1_kunit_tasks.jsonl       # Original 16-task v1.0 benchmark (Easy / Medium / Hard)
+│       ├── driver_kunit_bench_v2.jsonl    # Expanded 40-task DriverKUnit-Bench 2.0 (16 upstream-ref, 6 OOD)
+│       └── real_bug_regressions_6_12.jsonl # Manifest for 11 real historical Linux 6.12.y bug regressions
 ├── experiments/
-│   ├── PHASE1_FINAL_REPORT.md             # Full Phase 1 ablation & mutation testing report
+│   ├── PHASE1_FINAL_REPORT.md             # Full Phase 1 v1.0 ablation & mutation testing report
 │   ├── step0_kunit_verify_report.txt      # Step 0 official upstream KUnit environment verification
 │   ├── step1_evaluator_smoke_report.json  # Step 1 evaluator positive & negative smoke tests
 │   ├── step2_easy_colab_ai_v2/report.md   # Step 2 Easy-tier Gemini verification scorecard
@@ -94,25 +107,28 @@ linux-driver-agent/
 │   ├── 01_step1_evaluator_smoke_test.ipynb
 │   ├── 02_step2_agent_vs_baseline.ipynb
 │   ├── 03_step3_deepseek_full_benchmark.ipynb
-│   └── 04_step3_agent_v3_and_mutation.ipynb    # Reproducible Colab pipeline for v3 + mutation eval
+│   ├── 04_step3_agent_v3_and_mutation.ipynb    # Reproducible Colab pipeline for v3 + mutation eval
+│   └── 05_v1_1_mini_loop_and_bench2.ipynb      # v1.1 analyzer, in_file_include, and 3-driver mini-loop
 ├── src/
-│   ├── cli.py                             # Unified CLI entrypoint (`linux-driver-agent`)
+│   ├── cli.py                             # Unified CLI (`list-tasks`, `analyze`, `prepare`, `evaluate`, `run`, `mutate`, `regress`)
 │   ├── agent/
 │   │   ├── llm_client.py                  # Multi-backend LLM client (DeepSeek/OpenAI-compat/Colab/Gemini)
-│   │   ├── loop.py                        # Baseline & ReAct self-repair loop + coverage guardrail
-│   │   └── protocol.py                    # Hybrid JSON + fenced C parser with truncation/hallucination guards
+│   │   ├── loop.py                        # ReAct self-repair loop, lossless trajectories & context compaction
+│   │   └── protocol.py                    # Hybrid JSON + fenced C parser with `<think>` & truncation guards
 │   ├── benchmark/
-│   │   ├── evaluate_kunit.py              # Incremental Kbuild + QEMU + 9p gcov/lcov evaluator
-│   │   ├── mutation_eval.py               # 9-operator Linux driver mutation testing engine
-│   │   ├── parsers.py                     # GCC macro-note / multi-line KTAP / Panic / lcov parsers
+│   │   ├── evaluate_kunit.py              # Dual-mode (standalone + in_file_include) QEMU + gcov + KASAN evaluator
+│   │   ├── mutation_eval.py               # Linux driver mutation testing engine
+│   │   ├── parsers.py                     # GCC macro-note / KTAP / Panic / KASAN-UBSAN / function-scoped lcov parsers
+│   │   ├── regression_eval.py             # Real upstream linux-6.12.y historical bug regression evaluator
 │   │   ├── run_experiment.py              # Checkpoint-resumable benchmark runner & tier report renderer
 │   │   └── tasks.py                       # Benchmark task loader & schema
 │   ├── prompts/
-│   │   ├── kunit_driver_guide.md          # Linux 6.12 driver KUnit testing field guide
-│   │   └── kunit_prompts.py               # System/task prompts & large-file target function index
+│   │   ├── kunit_driver_guide.md          # General Linux 6.12 driver KUnit & Mock patterns field guide
+│   │   └── kunit_prompts.py               # Mode-aware system/task prompts & target function line index
 │   └── tools/
+│       ├── driver_analyzer.py             # Static Makefile / Kconfig / C function-span driver analyzer
 │       └── kernel_tools.py                # Anti-leak read/search/write_and_run kernel toolbox
-└── tests/                                 # 25 offline unit tests (runs in <0.1s on macOS/Linux)
+└── tests/                                 # 47 offline unit tests (runs in <0.1s on macOS/Linux)
 ```
 
 ---
@@ -125,12 +141,13 @@ linux-driver-agent/
 git clone https://github.com/WangWenjie99/linux-driver-agent.git
 cd linux-driver-agent
 
-# Run all 25 offline unit tests (no kernel build or API key needed)
+# Run all 47 offline unit tests (no kernel build or API key needed)
 python3 -m unittest discover -s tests -v
 
 # Optional: install editable unified CLI
 pip install -e .
-linux-driver-agent list-tasks
+linux-driver-agent list-tasks --tasks datasets/tasks/driver_kunit_bench_v2.jsonl
+linux-driver-agent analyze drivers/hwmon/tmp102.c --kernel-dir /path/to/linux-6.12
 ```
 
 ### 2. Reproducing Full Linux 6.12 Experiments (Linux or Google Colab CPU Runtime)
@@ -165,15 +182,16 @@ linux-driver-agent mutate \
 
 ## Roadmap
 
-This repository evolves in two integrated phases:
+This repository deepens **Phase 1 (`v1.0 → v1.5`)** into both a conference-grade research benchmark and an engineering-ready driver test generator before extending to **Phase 2**:
 
-* **Phase 1 (`v1.0.0` — Completed)**: Autonomous Linux 6.12 Driver KUnit Test-Generation & Mutation-Testing Agent
-  * [x] Step 0–1: Incremental Linux 6.12 KUnit + QEMU + virtio-9p `gcov/lcov` evaluator and 16-task benchmark
-  * [x] Step 2–3: Agent v2 → Agent v3 kernel optimization (100% compile / 93.75% pass / 87.10% line coverage) + 9-operator Mutation Testing (73.61% end-to-end bug-catch rate)
-* **Phase 2 (`v2.0.0` — Upcoming on this repo)**: Cross-Version Linux Driver Patch Backporting Agent + Integrated KUnit Regression Verification
-  * [ ] Step 4: Reuse the `src/agent/` core loop and add Git history symbol search (`git_log_symbol`, `git_blame`), patch application, and localized driver build (`make M=drivers/xxx`) tools
-  * [ ] Step 5: Construct/integrate real upstream Linux LTS driver backport benchmarks
-  * [ ] Step 6: **End-to-End Integration** — chain Phase 1's KUnit Agent right after Phase 2's backporting Agent to automatically verify behavioral correctness beyond mere compilation, with optional open-weight code model LoRA fine-tuning
+* **Phase 1 Core (`v1.0.0` — Released)**: 16-task Linux 6.12 KUnit benchmark, Agent v3 (100% compile / 93.75% pass / 87.10% line coverage), and 9-operator Mutation Testing (73.61% end-to-end bug-catch rate).
+* **Phase 1 Deep Upgrade (`v1.1` → `v1.5` — Active)**
+  * [x] **`v1.1.0` — Universal Driver Engine & DriverKUnit-Bench 2.0**: Static Makefile/Kconfig/function analyzer, dual-mode `standalone` + `in_file_include` for `static` driver functions, function-scoped coverage, KASAN/UBSAN verification, 40-task benchmark (16+ subsystems, 16 upstream-ref, 6 OOD), and 11 real upstream `linux-6.12.y` `Fixes:` bug regressions (`47/47` unit tests).
+  * [ ] **`v1.2.0` — Agent v4 (Mutation-Guided Self-Refinement)**: 13 kernel-driver mutation operators, covered-line filtering, strict Dev vs. Held-out mutant isolation, two-stage assertion hardening loop, and full 40-task comparison vs. upstream maintainer KUnit tests & real `6.12.y` regressions.
+  * [ ] **`v1.3.0` — Multi-Model & Open-Weight Code LLM Evaluation**: Cross-model scaling study comparing API models (DeepSeek, Gemini) vs. local open-weight models (`Qwen2.5-Coder` 7B/14B/32B, `DeepSeek-Coder-V2-Lite`, `Qwen3-Coder-30B-A3B`) via vLLM.
+  * [ ] **`v1.4.0` — Golden Trajectory Curation & LoRA Fine-Tuning**: Rejection sampling over 60–80 strictly disjoint training drivers + Unsloth LoRA fine-tuning (`DriverKUnit-Coder-7B`) evaluated on held-out + OOD subsystems.
+  * [ ] **`v1.5.0` — Engineering Productization (`linux-driver-agent generate`)**: Arbitrary unseen driver `.c` onboarding, dynamic incremental sandbox build, automated `scripts/checkpatch.pl --strict` repair loop, and upstream-ready `.patch` + verification report export.
+* **Phase 2 (`v2.0.0` — Future)**: Cross-Version Linux Driver Patch Backporting Agent chained directly into Phase 1's automated KUnit regression generator.
 
 ---
 

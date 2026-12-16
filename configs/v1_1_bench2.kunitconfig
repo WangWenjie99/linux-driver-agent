@@ -1,0 +1,73 @@
+# Linux-Driver-Agent DriverKUnit-Bench 2.0 Base KUnit Config (40 tasks, x86_64 QEMU + 9p + gcov)
+# Builds a single base kernel image covering 14+ Linux 6.12 driver subsystems;
+# each Agent iteration modifies only drivers/kunit_agent_slot/agent_test.c (standalone)
+# or <target_dir>/agent_kunit_inline.c (in_file_include) for ~25s incremental compile + ~4s QEMU.
+
+CONFIG_KUNIT=y
+CONFIG_KUNIT_DEBUGFS=y
+CONFIG_KUNIT_ALL_TESTS=n
+CONFIG_KUNIT_EXAMPLE_TEST=n
+CONFIG_HID_KUNIT_TEST=n
+CONFIG_DRM_KUNIT_TEST=n
+CONFIG_IIO_KUNIT_TEST=n
+CONFIG_REGMAP_KUNIT=n
+CONFIG_CLK_KUNIT_TEST=n
+CONFIG_PM_QOS_KUNIT_TEST=n
+CONFIG_INPUT_KUNIT_TEST=n
+
+# Enable debugfs and targeted per-file gcov (NOT global PROFILE_ALL)
+CONFIG_DEBUG_FS=y
+CONFIG_GCOV_KERNEL=y
+CONFIG_GCOV_PROFILE_ALL=n
+
+# QEMU virtio-9p shared host directory for exporting /sys/kernel/debug/gcov/*.gcda
+CONFIG_NET=y
+CONFIG_NETDEVICES=y
+CONFIG_PCI=y
+CONFIG_PM=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_NET_9P=y
+CONFIG_NET_9P_VIRTIO=y
+CONFIG_NETWORK_FILESYSTEMS=y
+CONFIG_9P_FS=y
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+
+# Core & Phase 1 v1.0 subsystems
+CONFIG_COMMON_CLK=y
+CONFIG_DRM=y
+CONFIG_IIO=y
+CONFIG_IIO_BUFFER=y
+CONFIG_IIO_TRIGGERED_BUFFER=y
+CONFIG_IIO_RESCALE=y
+CONFIG_THERMAL=y
+
+# DriverKUnit-Bench 2.0 real peripheral & bus subsystems (additional libs selected by KUNIT_AGENT_SLOT)
+CONFIG_I2C=y
+CONFIG_I2C_SMBUS=y
+CONFIG_SPI=y
+CONFIG_SPI_MASTER=y
+CONFIG_GPIOLIB=y
+CONFIG_HWMON=y
+CONFIG_SENSORS_TMP102=y
+CONFIG_SENSORS_LM75=y
+CONFIG_SENSORS_INA2XX=y
+CONFIG_AD7476=y
+CONFIG_PWM=y
+CONFIG_PWM_PCA9685=y
+CONFIG_PWM_LPSS_PCI=y
+CONFIG_INPUT=y
+CONFIG_USB_SUPPORT=y
+CONFIG_USB=y
+CONFIG_HID_SUPPORT=y
+CONFIG_HID=y
+CONFIG_USB_HID=y
+CONFIG_HID_UCLOGIC=y
+
+# Permanent evaluation slot (also selects prompt-less library targets)
+CONFIG_KUNIT_AGENT_SLOT=y

@@ -12,21 +12,46 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 C_FENCE_RE = re.compile(r"```(?:c|cpp|C)\s*\n(.*?)```", re.DOTALL)
 ANY_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", re.DOTALL)
+THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 HALLUCINATED_TURN_RE = re.compile(
     r"(?m)^\s*(?:###\s*(?:USER|SYSTEM|ASSISTANT)\b|Tool result\s*\()",
     re.IGNORECASE,
 )
 
 
+def strip_reasoning_tags(text: str) -> Tuple[str, str]:
+    """Strip <think>...</think> reasoning tags (Qwen3 / DeepSeek-R1) and return (clean, reasoning)."""
+    raw = text or ""
+    thoughts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if inner:
+            thoughts.append(inner)
+        return ""
+
+    cleaned = THINK_BLOCK_RE.sub(_collect, raw)
+    # If an unclosed <think> appeared BEFORE any json/c code fence, drop only the leading unclosed tag
+    if "<think>" in cleaned.lower():
+        m = UNCLOSED_THINK_RE.search(cleaned)
+        if m:
+            before = cleaned[: m.start()].strip()
+            if before:
+                thoughts.append(m.group(0)[7:].strip())
+                cleaned = before
+    return cleaned.strip(), "\n\n".join(thoughts).strip()
+
+
 def strip_hallucinated_continuation(text: str) -> str:
     """Truncate text if a text-only LLM hallucinated subsequent turns (e.g. '### USER')."""
-    raw = (text or "").strip()
+    raw, _ = strip_reasoning_tags(text)
     m = HALLUCINATED_TURN_RE.search(raw)
     if m and m.start() > 0:
         return raw[: m.start()].strip()

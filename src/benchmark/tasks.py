@@ -26,16 +26,20 @@ class KUnitTask:
     source_lines: int
     headers: List[str]
     target_functions: List[str]
-    integration_mode: str = "standalone"
+    integration_mode: str = "standalone"  # "standalone" | "in_file_include"
     kconfig_deps: List[str] = field(default_factory=list)
     module_import_ns: List[str] = field(default_factory=list)
     has_upstream_kunit: bool = False
     upstream_test_file: Optional[str] = None
     description: str = ""
     mock_hint: str = ""
+    split: str = "test"  # "test" | "train" | "ood_test"
+    regression_fix_commit: Optional[str] = None
+    requires_static_access: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> "KUnitTask":
+        mode = data.get("integration_mode", "standalone")
         return cls(
             task_id=data["task_id"],
             tier=data["tier"],
@@ -45,13 +49,18 @@ class KUnitTask:
             source_lines=int(data.get("source_lines", 0)),
             headers=list(data.get("headers", [])),
             target_functions=list(data.get("target_functions", [])),
-            integration_mode=data.get("integration_mode", "standalone"),
+            integration_mode=mode,
             kconfig_deps=list(data.get("kconfig_deps", [])),
             module_import_ns=list(data.get("module_import_ns", [])),
             has_upstream_kunit=bool(data.get("has_upstream_kunit", False)),
             upstream_test_file=data.get("upstream_test_file"),
             description=data.get("description") or data.get("description_zh", ""),
             mock_hint=data.get("mock_hint") or data.get("mock_hint_zh", ""),
+            split=data.get("split", "test"),
+            regression_fix_commit=data.get("regression_fix_commit"),
+            requires_static_access=bool(
+                data.get("requires_static_access", mode == "in_file_include")
+            ),
         )
 
 
