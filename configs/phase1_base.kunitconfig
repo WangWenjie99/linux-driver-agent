@@ -1,18 +1,20 @@
-# Linux-Driver-Agent Phase 1 Base KUnit Config (x86_64 QEMU + 9p + gcov)
-# 目标：一次性编好包含所有 Phase 1 目标驱动子系统的基础内核；
-# 之后 Agent 每轮只修改 drivers/kunit_agent_slot/agent_test.c 做增量编译，将每轮验证压缩到秒级！
+# Linux-Driver-Agent Phase 1 Base KUnit Config (x86_64 QEMU + virtio-9p + gcov)
+# Builds a single base kernel image containing all Phase 1 driver subsystems;
+# each Agent iteration then modifies only drivers/kunit_agent_slot/agent_test.c
+# for fast (~25s) incremental compilation and ~4s QEMU execution.
 
 CONFIG_KUNIT=y
 CONFIG_KUNIT_DEBUGFS=y
 CONFIG_KUNIT_ALL_TESTS=n
 CONFIG_KUNIT_EXAMPLE_TEST=n
 
-# 打开 debugfs 和内核 gcov 代码覆盖率框架（不在全局开启 PROFILE_ALL，改为只对单题目标文件精准插桩！）
+# Enable debugfs and kernel gcov framework (targeted per-file GCOV_PROFILE_<obj> := y
+# is applied only to the 16 benchmark targets rather than global PROFILE_ALL)
 CONFIG_DEBUG_FS=y
 CONFIG_GCOV_KERNEL=y
 CONFIG_GCOV_PROFILE_ALL=n
 
-# QEMU virtio-9p 共享目录支持：用于在虚拟机跑完测试后，1 秒钟把 /sys/kernel/debug/gcov 里的 .gcda 拷回宿主机
+# QEMU virtio-9p shared host directory support for exporting /sys/kernel/debug/gcov/*.gcda
 CONFIG_NET=y
 CONFIG_PCI=y
 CONFIG_VIRTIO_MENU=y
@@ -28,7 +30,7 @@ CONFIG_BINFMT_SCRIPT=y
 CONFIG_PROC_FS=y
 CONFIG_SYSFS=y
 
-# Phase 1 涵盖的驱动子系统（其余隐藏依赖由 CONFIG_KUNIT_AGENT_SLOT 的 select 自动拉起）
+# Phase 1 driver subsystems (additional dependencies are selected via CONFIG_KUNIT_AGENT_SLOT)
 CONFIG_COMMON_CLK=y
 CONFIG_DRM=y
 CONFIG_IIO=y

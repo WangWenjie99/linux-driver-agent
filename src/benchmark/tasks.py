@@ -31,8 +31,8 @@ class KUnitTask:
     module_import_ns: List[str] = field(default_factory=list)
     has_upstream_kunit: bool = False
     upstream_test_file: Optional[str] = None
-    description_zh: str = ""
-    mock_hint_zh: str = ""
+    description: str = ""
+    mock_hint: str = ""
 
     @classmethod
     def from_dict(cls, data: dict) -> "KUnitTask":
@@ -50,8 +50,8 @@ class KUnitTask:
             module_import_ns=list(data.get("module_import_ns", [])),
             has_upstream_kunit=bool(data.get("has_upstream_kunit", False)),
             upstream_test_file=data.get("upstream_test_file"),
-            description_zh=data.get("description_zh", ""),
-            mock_hint_zh=data.get("mock_hint_zh", ""),
+            description=data.get("description") or data.get("description_zh", ""),
+            mock_hint=data.get("mock_hint") or data.get("mock_hint_zh", ""),
         )
 
 
