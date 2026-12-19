@@ -26,119 +26,87 @@ import argparse
 import datetime
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.agent.llm_client import BaseLLMClient, create_llm_client
-from src.agent.loop import TaskRunResult, run_agent_on_task, run_baseline_on_task
-from src.benchmark.evaluate_kunit import EvalResult
-from src.benchmark.tasks import DEFAULT_TASKS_PATH, KUnitTask, load_tasks
-from src.tools.kernel_tools import EvaluatorFn
+from src.agent.runner import run_agent_task, run_baseline_task
+from src.agent.trajectory import TaskRunResult
+from src.benchmark.adapters import (
+    bind_candidate_evaluator,
+    bind_dev_mutation_prober,
+)
+from src.benchmark.checkpoints import (
+    CHECKPOINT_SCHEMA_VERSION,
+    GENERATION_PROTOCOL_VERSION,
+    SCORING_PROTOCOL_VERSION,
+    CheckpointConflictError,
+    GenerationCheckpointConfig,
+    MixedExperimentError,
+    atomic_write_json,
+    atomic_write_text,
+    build_generation_checkpoint_config,
+    check_existing_report_compatibility,
+    load_generation_checkpoint,
+    publish_generation_artifacts,
+)
+from src.benchmark.metrics import (
+    TIER_ORDER,
+    compute_generation_by_backend_model as _group_results_by_backend_model,
+    compute_generation_by_tier as _aggregate_by_tier,
+    compute_generation_metrics as _aggregate_metrics,
+    compute_generation_summary,
+    ordered_tiers as _ordered_tiers,
+)
+from src.benchmark.reports import (
+    reconstruct_generation_report_from_checkpoints,
+    render_generation_markdown,
+    write_generation_reports,
+)
+from src.benchmark.tasks import DEFAULT_TASKS_PATH, load_tasks
+from src.core import EvalResult, EvaluatorFn, KUnitTask, MutantEvalFn, MutationProbeFn
+from src.llm import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_TEMPERATURE,
+    BaseLLMClient,
+    GenerationConfig,
+    create_llm_client,
+    get_requested_model,
+)
 
 
-TIER_ORDER = ("easy", "medium", "hard")
+def _try_load_cached_result(
+    traj_path: Path,
+    test_path: Path,
+    expected_config: Optional[GenerationCheckpointConfig] = None,
+    *,
+    on_conflict: str = "error",
+) -> Optional[TaskRunResult]:
+    """Load and verify a per-task checkpoint against expected_config.
 
+    Returns a verified TaskRunResult only on an exact identity and C-file match.
+    Returns None when missing, retryable (runtime_error), or invalidated under
+    on_conflict='rerun'. Raises CheckpointConflictError on conflict when
+    on_conflict='error'. Never reuses unverified/legacy checkpoints.
+    """
+    if on_conflict not in ("error", "rerun"):
+        raise ValueError(f"Unsupported on_conflict policy: {on_conflict!r}")
+    if expected_config is None:
+        return None
 
-def _aggregate_metrics(results: List[TaskRunResult]) -> Dict[str, Any]:
-    n = len(results)
-    if n == 0:
-        return {
-            "tasks": 0,
-            "compiled_count": 0,
-            "passed_count": 0,
-            "compile_rate_pct": 0.0,
-            "pass_rate_pct": 0.0,
-            "avg_line_coverage_pct": 0.0,
-            "avg_branch_coverage_pct": 0.0,
-            "avg_target_line_coverage_pct": 0.0,
-            "avg_target_branch_coverage_pct": 0.0,
-            "sanitizer_error_count": 0,
-            "avg_turns": 0.0,
-            "avg_eval_calls": 0.0,
-            "total_tokens": 0,
-            "total_wall_seconds": 0.0,
-        }
-    compiled = sum(1 for r in results if r.eval_result.compiled)
-    passed = sum(1 for r in results if r.eval_result.kunit_passed)
-    avg_line = round(sum(r.eval_result.line_coverage_pct for r in results) / n, 2)
-    avg_branch = round(sum(r.eval_result.branch_coverage_pct for r in results) / n, 2)
-    avg_target_line = round(
-        sum(
-            (
-                r.eval_result.target_line_coverage_pct
-                if r.eval_result.target_lines_total > 0
-                else r.eval_result.line_coverage_pct
-            )
-            for r in results
-        )
-        / n,
-        2,
+    outcome = load_generation_checkpoint(
+        traj_path=traj_path,
+        test_path=test_path,
+        expected_config=expected_config,
     )
-    avg_target_branch = round(
-        sum(
-            (
-                r.eval_result.target_branch_coverage_pct
-                if r.eval_result.target_branches_total > 0
-                else r.eval_result.branch_coverage_pct
-            )
-            for r in results
-        )
-        / n,
-        2,
-    )
-    sanitizer_errors = sum(1 for r in results if r.eval_result.sanitizer_error)
-    avg_turns = round(sum(r.turns_used for r in results) / n, 2)
-    avg_evals = round(sum(r.eval_calls for r in results) / n, 2)
-    total_tokens = sum(r.total_tokens for r in results)
-    total_wall = round(sum(r.wall_seconds for r in results), 2)
-    return {
-        "tasks": n,
-        "compiled_count": compiled,
-        "passed_count": passed,
-        "compile_rate_pct": round((compiled / n) * 100.0, 2),
-        "pass_rate_pct": round((passed / n) * 100.0, 2),
-        "avg_line_coverage_pct": avg_line,
-        "avg_branch_coverage_pct": avg_branch,
-        "avg_target_line_coverage_pct": avg_target_line,
-        "avg_target_branch_coverage_pct": avg_target_branch,
-        "sanitizer_error_count": sanitizer_errors,
-        "avg_turns": avg_turns,
-        "avg_eval_calls": avg_evals,
-        "total_tokens": total_tokens,
-        "total_wall_seconds": total_wall,
-    }
-
-
-def _ordered_tiers(results: List[TaskRunResult]) -> List[str]:
-    present = {r.tier for r in results}
-    ordered = [t for t in TIER_ORDER if t in present]
-    for t in sorted(present):
-        if t not in ordered:
-            ordered.append(t)
-    return ordered
-
-
-def _aggregate_by_tier(results: List[TaskRunResult]) -> Dict[str, Dict[str, Any]]:
-    tiers = _ordered_tiers(results)
-    return {t: _aggregate_metrics([r for r in results if r.tier == t]) for t in tiers}
-
-
-def _try_load_cached_result(traj_path: Path, test_path: Path) -> Optional[TaskRunResult]:
-    """Load an existing per-task trajectory JSON when resuming; return None if missing/errored."""
-    if not traj_path.exists():
+    if outcome.status == "hit":
+        return outcome.result
+    if outcome.status in ("missing", "retryable_error"):
         return None
-    try:
-        data = json.loads(traj_path.read_text(encoding="utf-8"))
-        res = TaskRunResult.from_dict(data)
-    except Exception:
-        return None
-    if res.finish_reason == "runtime_error":
-        return None
-    if res.final_code and not test_path.exists():
-        test_path.parent.mkdir(parents=True, exist_ok=True)
-        test_path.write_text(res.final_code, encoding="utf-8")
-    return res
+    if on_conflict == "error":
+        raise outcome.to_conflict_error(expected_config.task_id, expected_config.mode)
+    return None
 
 
 def _make_runtime_error_result(
@@ -148,13 +116,15 @@ def _make_runtime_error_result(
     exc: Exception,
     elapsed_sec: float,
 ) -> TaskRunResult:
+    req_model = get_requested_model(llm)
     return TaskRunResult(
         mode=mode,
         task_id=task.task_id,
         tier=task.tier,
         target_file=task.target_file,
         backend=llm.backend_name,
-        model=getattr(llm, "model", None) or "unknown",
+        model=req_model or "unknown",
+        requested_model=req_model,
         turns_used=0,
         eval_calls=0,
         wall_seconds=round(elapsed_sec, 2),
@@ -176,120 +146,22 @@ def render_markdown_report(
     meta: Dict[str, Any],
     baseline_results: List[TaskRunResult],
     agent_results: List[TaskRunResult],
+    *,
+    summary: Optional[Dict[str, Any]] = None,
 ) -> str:
-    b_map = {r.task_id: r for r in baseline_results}
-    a_map = {r.task_id: r for r in agent_results}
-    task_ids = list(dict.fromkeys([r.task_id for r in baseline_results] + [r.task_id for r in agent_results]))
-
-    b_agg = _aggregate_metrics(baseline_results)
-    a_agg = _aggregate_metrics(agent_results)
-
-    lines: List[str] = [
-        "# Phase 1 — Baseline vs Agent KUnit Benchmark Report",
-        "",
-        f"- **Generated at**: `{meta['timestamp']}`",
-        f"- **Backend / Model**: `{meta['backend']}` / `{meta['model']}`",
-        f"- **Tasks**: `{len(task_ids)}` (`{meta['selection']}`)",
-        f"- **Max Agent Turns**: `{meta['max_turns']}`",
-        "",
-        "## Overall Summary",
-        "",
-        "| Metric | Baseline (Single-Shot) | Agent (ReAct Self-Repair) | Delta |",
-        "| :--- | :---: | :---: | :---: |",
-    ]
-
-    if baseline_results and agent_results:
-        lines.extend(
-            [
-                f"| Compile Rate | {b_agg['compile_rate_pct']}% ({b_agg['compiled_count']}/{b_agg['tasks']}) | **{a_agg['compile_rate_pct']}%** ({a_agg['compiled_count']}/{a_agg['tasks']}) | {a_agg['compile_rate_pct'] - b_agg['compile_rate_pct']:+.2f}% |",
-                f"| KUnit Pass Rate | {b_agg['pass_rate_pct']}% ({b_agg['passed_count']}/{b_agg['tasks']}) | **{a_agg['pass_rate_pct']}%** ({a_agg['passed_count']}/{a_agg['tasks']}) | {a_agg['pass_rate_pct'] - b_agg['pass_rate_pct']:+.2f}% |",
-                f"| Avg Line Coverage | {b_agg['avg_line_coverage_pct']}% | **{a_agg['avg_line_coverage_pct']}%** | {a_agg['avg_line_coverage_pct'] - b_agg['avg_line_coverage_pct']:+.2f}% |",
-                f"| Avg Branch Coverage | {b_agg['avg_branch_coverage_pct']}% | **{a_agg['avg_branch_coverage_pct']}%** | {a_agg['avg_branch_coverage_pct'] - b_agg['avg_branch_coverage_pct']:+.2f}% |",
-                f"| Avg Turns / Eval Calls | 1.0 / 1.0 | {a_agg['avg_turns']} / {a_agg['avg_eval_calls']} | — |",
-                f"| Total Tokens | {b_agg['total_tokens']:,} | {a_agg['total_tokens']:,} | — |",
-                f"| Total Wall Time | {b_agg['total_wall_seconds']:.1f}s | {a_agg['total_wall_seconds']:.1f}s | — |",
-            ]
+    """Render generation report Markdown via `src.benchmark.reports` using pre-computed metrics."""
+    eff_summary = (
+        summary
+        if summary is not None
+        else compute_generation_summary(
+            baseline_results,
+            agent_results,
+            include_backend_model_groups=bool(
+                meta.get("mixed_backends") or meta.get("mixed_models")
+            ),
         )
-    elif agent_results:
-        lines.extend(
-            [
-                f"| Compile Rate | — | **{a_agg['compile_rate_pct']}%** ({a_agg['compiled_count']}/{a_agg['tasks']}) | — |",
-                f"| KUnit Pass Rate | — | **{a_agg['pass_rate_pct']}%** ({a_agg['passed_count']}/{a_agg['tasks']}) | — |",
-                f"| Avg Line Coverage | — | **{a_agg['avg_line_coverage_pct']}%** | — |",
-                f"| Avg Branch Coverage | — | **{a_agg['avg_branch_coverage_pct']}%** | — |",
-                f"| Avg Turns / Eval Calls | — | {a_agg['avg_turns']} / {a_agg['avg_eval_calls']} | — |",
-                f"| Total Tokens | — | {a_agg['total_tokens']:,} | — |",
-            ]
-        )
-    elif baseline_results:
-        lines.extend(
-            [
-                f"| Compile Rate | **{b_agg['compile_rate_pct']}%** ({b_agg['compiled_count']}/{b_agg['tasks']}) | — | — |",
-                f"| KUnit Pass Rate | **{b_agg['pass_rate_pct']}%** ({b_agg['passed_count']}/{b_agg['tasks']}) | — | — |",
-                f"| Avg Line Coverage | **{b_agg['avg_line_coverage_pct']}%** | — | — |",
-                f"| Avg Branch Coverage | **{b_agg['avg_branch_coverage_pct']}%** | — | — |",
-                f"| Total Tokens | {b_agg['total_tokens']:,} | — | — |",
-            ]
-        )
-
-    # Render per-tier breakdown when spanning multiple difficulty tiers
-    all_tiers = _ordered_tiers(baseline_results + agent_results)
-    if len(all_tiers) >= 2:
-        b_tiers = _aggregate_by_tier(baseline_results)
-        a_tiers = _aggregate_by_tier(agent_results)
-
-        def _tier_cell(agg: Optional[Dict[str, Any]], show_turns: bool = False) -> str:
-            if not agg or agg["tasks"] == 0:
-                return "—"
-            base = (
-                f"Comp {agg['compile_rate_pct']}% ({agg['compiled_count']}/{agg['tasks']}) · "
-                f"Pass {agg['pass_rate_pct']}% ({agg['passed_count']}/{agg['tasks']}) · "
-                f"Line {agg['avg_line_coverage_pct']}% · Branch {agg['avg_branch_coverage_pct']}%"
-            )
-            return f"{base} · {agg['avg_turns']}t" if show_turns else base
-
-        lines.extend(
-            [
-                "",
-                "## By Difficulty Tier",
-                "",
-                "| Tier | Baseline (Single-Shot) | Agent (ReAct Self-Repair) |",
-                "| :--- | :---: | :---: |",
-            ]
-        )
-        for tier in all_tiers:
-            lines.append(
-                f"| `{tier}` | {_tier_cell(b_tiers.get(tier))} | {_tier_cell(a_tiers.get(tier), show_turns=True)} |"
-            )
-
-    lines.extend(
-        [
-            "",
-            "## Per-Task Breakdown",
-            "",
-            "| Tier | Task ID | Target File | Baseline (Comp / Pass / Line% / Branch%) | Agent (Comp / Pass / Line% / Branch% / Turns) |",
-            "| :--- | :--- | :--- | :---: | :---: |",
-        ]
     )
-
-    def _fmt(r: Optional[TaskRunResult], show_turns: bool = False) -> str:
-        if r is None:
-            return "—"
-        if r.finish_reason == "runtime_error":
-            return "ERR"
-        e = r.eval_result
-        c = "OK" if e.compiled else "FAIL"
-        p = f"PASS({e.tests_passed}/{e.tests_run})" if e.kunit_passed else f"FAIL({e.tests_passed}/{e.tests_run})"
-        base = f"{c} / {p} / {e.line_coverage_pct}% / {e.branch_coverage_pct}%"
-        return f"{base} / {r.turns_used}t" if show_turns else base
-
-    for tid in task_ids:
-        ref = a_map.get(tid) or b_map[tid]
-        lines.append(
-            f"| `{ref.tier}` | `{tid}` | `{ref.target_file}` | {_fmt(b_map.get(tid))} | {_fmt(a_map.get(tid), show_turns=True)} |"
-        )
-
-    return "\n".join(lines) + "\n"
+    return render_generation_markdown(meta, eff_summary, baseline_results, agent_results)
 
 
 def _write_reports(
@@ -301,34 +173,24 @@ def _write_reports(
     modes: List[str],
     baseline_results: List[TaskRunResult],
     agent_results: List[TaskRunResult],
+    *,
+    requested_model: Optional[str] = None,
+    allow_mixed_models: bool = False,
+    expected_task_count: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], str]:
-    meta = {
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "backend": backend,
-        "model": model,
-        "selection": selection_label,
-        "max_turns": max_turns,
-        "modes": modes,
-    }
-    report = {
-        "meta": meta,
-        "summary": {
-            "baseline": _aggregate_metrics(baseline_results),
-            "agent": _aggregate_metrics(agent_results),
-            "by_tier": {
-                "baseline": _aggregate_by_tier(baseline_results),
-                "agent": _aggregate_by_tier(agent_results),
-            },
-        },
-        "baseline_results": [r.to_dict() for r in baseline_results],
-        "agent_results": [r.to_dict() for r in agent_results],
-    }
-    (output_dir / "report.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    return write_generation_reports(
+        output_dir=output_dir,
+        backend=backend,
+        model=model,
+        selection_label=selection_label,
+        max_turns=max_turns,
+        modes=modes,
+        baseline_results=baseline_results,
+        agent_results=agent_results,
+        requested_model=requested_model,
+        allow_mixed_models=allow_mixed_models,
+        expected_task_count=expected_task_count,
     )
-    md_text = render_markdown_report(meta, baseline_results, agent_results)
-    (output_dir / "report.md").write_text(md_text, encoding="utf-8")
-    return report, md_text
 
 
 def run_benchmark_experiment(
@@ -349,137 +211,243 @@ def run_benchmark_experiment(
     mutation_guided: bool = False,
     max_mutation_probes: int = 2,
     mutation_probe_mutants: int = 3,
+    on_conflict: str = "error",
+    mutant_evaluator_fn: Optional[MutantEvalFn] = None,
+    mutation_probe_fn: Optional[MutationProbeFn] = None,
+    generation_config: Optional[GenerationConfig] = None,
 ) -> Dict[str, Any]:
-    """Run Baseline and/or Agent across selected tasks with per-task checkpointing & resume."""
+    """Run Baseline and/or Agent across selected tasks with config-verified checkpointing & resume."""
+    if on_conflict not in ("error", "rerun"):
+        raise ValueError(f"Unsupported on_conflict policy: {on_conflict!r}")
+
+    effective_gen_cfg = generation_config if generation_config is not None else GenerationConfig()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "baseline_tests").mkdir(exist_ok=True)
     (output_dir / "agent_tests").mkdir(exist_ok=True)
     (output_dir / "trajectories").mkdir(exist_ok=True)
 
+    # Bind real kernel executors in the outer benchmark layer before calling pure Agent runners.
+    effective_evaluator_fn: EvaluatorFn = (
+        evaluator_fn
+        if evaluator_fn is not None
+        else bind_candidate_evaluator(
+            kernel_dir=Path(kernel_dir),
+            build_dir=Path(build_dir),
+            jobs=jobs,
+            timeout_sec=timeout_sec,
+            subtract_boot_baseline=True,
+            collect_coverage=True,
+        )
+    )
+    effective_mutation_probe_fn: MutationProbeFn = (
+        mutation_probe_fn
+        if mutation_probe_fn is not None
+        else bind_dev_mutation_prober(
+            kernel_dir=Path(kernel_dir),
+            build_dir=Path(build_dir),
+            jobs=jobs,
+            timeout_sec=timeout_sec,
+            mutant_evaluator_fn=mutant_evaluator_fn,
+        )
+    )
+
     baseline_results: List[TaskRunResult] = []
     agent_results: List[TaskRunResult] = []
-    detected_model = getattr(llm, "model", None) or "auto"
+    requested_model = get_requested_model(llm)
+    fallback_model_label = requested_model or "auto"
+    report_compat_checked = False
+
+    def _check_resume_slot(
+        mode_name: str,
+        task: KUnitTask,
+        traj_path: Path,
+        test_path: Path,
+    ) -> Tuple[GenerationCheckpointConfig, Optional[TaskRunResult]]:
+        nonlocal report_compat_checked
+        expected_cfg = build_generation_checkpoint_config(
+            mode=mode_name,
+            task=task,
+            llm=llm,
+            kernel_dir=kernel_dir,
+            build_dir=build_dir,
+            timeout_sec=timeout_sec,
+            evaluator_fn=evaluator_fn,
+            max_turns=max_turns,
+            include_driver_guide=include_driver_guide,
+            coverage_target_pct=coverage_target_pct,
+            mutation_guided=mutation_guided,
+            max_mutation_probes=max_mutation_probes,
+            mutation_probe_mutants=mutation_probe_mutants,
+            generation_config=effective_gen_cfg,
+        )
+        if not resume:
+            return expected_cfg, None
+
+        outcome = load_generation_checkpoint(
+            traj_path=traj_path,
+            test_path=test_path,
+            expected_config=expected_cfg,
+        )
+        if outcome.status == "hit":
+            if outcome.restored_test_file:
+                print(
+                    f"[{mode_name.capitalize()}] Restored missing {test_path.name} from verified checkpoint."
+                )
+            return expected_cfg, outcome.result
+
+        if outcome.status == "missing":
+            if on_conflict == "error" and not report_compat_checked:
+                report_err = check_existing_report_compatibility(output_dir, expected_cfg)
+                if report_err is not None:
+                    raise report_err
+                report_compat_checked = True
+            return expected_cfg, None
+
+        if outcome.status == "retryable_error":
+            return expected_cfg, None
+
+        if on_conflict == "error":
+            raise outcome.to_conflict_error(task.task_id, mode_name)
+
+        print(
+            f"[{mode_name.capitalize()}] Invalidating cached checkpoint for {task.task_id} "
+            f"({outcome.status}: {outcome.reason}); re-running."
+        )
+        return expected_cfg, None
+
+    def _run_mode_for_task(
+        mode_name: str,
+        task: KUnitTask,
+        test_path: Path,
+        traj_path: Path,
+        start_banner: str,
+        runner_call: Any,
+    ) -> TaskRunResult:
+        """Single unified per-task flow: resume check -> execute -> isolate error -> atomic publish."""
+        mode_label = mode_name.capitalize()
+        expected_cfg, cached = _check_resume_slot(mode_name, task, traj_path, test_path)
+        if cached is not None:
+            ev = cached.eval_result
+            extra = f" (turns={cached.turns_used})" if mode_name == "agent" else ""
+            print(
+                f"[{mode_label}] ⏭️ Resumed cached result for {task.task_id}: "
+                f"compiled={ev.compiled}, passed={ev.kunit_passed} ({ev.tests_passed}/{ev.tests_run}), "
+                f"line={ev.line_coverage_pct}%, branch={ev.branch_coverage_pct}%{extra}"
+            )
+            return cached
+
+        print(start_banner)
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(
+            prefix=f".staging_{task.task_id}_", dir=str(test_path.parent)
+        ) as staging_dir:
+            staging_test_path = Path(staging_dir) / test_path.name
+            try:
+                result = runner_call(staging_test_path)
+            except Exception as exc:
+                print(f"  ⚠️ {mode_label} runtime error on {task.task_id}: {exc}")
+                result = _make_runtime_error_result(
+                    mode_name, task, llm, exc, time.monotonic() - t0
+                )
+            publish_generation_artifacts(
+                result=result,
+                config=expected_cfg,
+                traj_path=traj_path,
+                test_path=test_path,
+            )
+        ev = result.eval_result
+        if mode_name == "agent":
+            print(
+                f"  -> Agent BEST: compiled={ev.compiled}, passed={ev.kunit_passed} "
+                f"({ev.tests_passed}/{ev.tests_run}), line={ev.line_coverage_pct}%, "
+                f"branch={ev.branch_coverage_pct}% (turns={result.turns_used}, evals={result.eval_calls})"
+            )
+        else:
+            print(
+                f"  -> Baseline: compiled={ev.compiled}, passed={ev.kunit_passed} "
+                f"({ev.tests_passed}/{ev.tests_run}), line={ev.line_coverage_pct}%, branch={ev.branch_coverage_pct}%"
+            )
+        return result
 
     for idx, task in enumerate(tasks, start=1):
         print(f"\n==================== [{idx}/{len(tasks)}] {task.task_id} ({task.tier} | {task.target_file}) ====================")
         if "baseline" in modes:
-            b_test_path = output_dir / "baseline_tests" / f"{task.task_id}_test.c"
-            b_traj_path = output_dir / "trajectories" / f"{task.task_id}_baseline.json"
-            cached = _try_load_cached_result(b_traj_path, b_test_path) if resume else None
-            if cached is not None:
-                b_res = cached
-                ev = b_res.eval_result
-                print(
-                    f"[Baseline] ⏭️ Resumed cached result for {task.task_id}: "
-                    f"compiled={ev.compiled}, passed={ev.kunit_passed} ({ev.tests_passed}/{ev.tests_run}), "
-                    f"line={ev.line_coverage_pct}%, branch={ev.branch_coverage_pct}%"
-                )
-            else:
-                print(f"[Baseline] Running single-shot generation for {task.task_id} ...")
-                t0 = time.monotonic()
-                try:
-                    b_res = run_baseline_on_task(
-                        task=task,
-                        llm=llm,
-                        kernel_dir=kernel_dir,
-                        build_dir=build_dir,
-                        output_test_path=b_test_path,
-                        jobs=jobs,
-                        timeout_sec=timeout_sec,
-                        evaluator_fn=evaluator_fn,
-                    )
-                except Exception as exc:
-                    print(f"  ⚠️ Baseline runtime error on {task.task_id}: {exc}")
-                    b_res = _make_runtime_error_result("baseline", task, llm, exc, time.monotonic() - t0)
-                b_traj_path.write_text(
-                    json.dumps(b_res.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
-                )
-                ev = b_res.eval_result
-                print(
-                    f"  -> Baseline: compiled={ev.compiled}, passed={ev.kunit_passed} "
-                    f"({ev.tests_passed}/{ev.tests_run}), line={ev.line_coverage_pct}%, branch={ev.branch_coverage_pct}%"
-                )
-            if b_res.model and b_res.model != "unknown":
-                detected_model = b_res.model
+            b_res = _run_mode_for_task(
+                mode_name="baseline",
+                task=task,
+                test_path=output_dir / "baseline_tests" / f"{task.task_id}_test.c",
+                traj_path=output_dir / "trajectories" / f"{task.task_id}_baseline.json",
+                start_banner=f"[Baseline] Running single-shot generation for {task.task_id} ...",
+                runner_call=lambda staging_p, t=task: run_baseline_task(
+                    task=t,
+                    llm=llm,
+                    kernel_dir=Path(kernel_dir),
+                    output_test_path=staging_p,
+                    evaluator_fn=effective_evaluator_fn,
+                    generation_config=effective_gen_cfg,
+                ),
+            )
             baseline_results.append(b_res)
 
         if "agent" in modes:
-            a_test_path = output_dir / "agent_tests" / f"{task.task_id}_test.c"
-            a_traj_path = output_dir / "trajectories" / f"{task.task_id}_agent.json"
-            cached = _try_load_cached_result(a_traj_path, a_test_path) if resume else None
-            if cached is not None:
-                a_res = cached
-                ev = a_res.eval_result
-                print(
-                    f"[Agent] ⏭️ Resumed cached result for {task.task_id}: "
-                    f"compiled={ev.compiled}, passed={ev.kunit_passed} ({ev.tests_passed}/{ev.tests_run}), "
-                    f"line={ev.line_coverage_pct}%, branch={ev.branch_coverage_pct}% (turns={a_res.turns_used})"
-                )
-            else:
-                print(f"[Agent] Running up to {max_turns} turns for {task.task_id} ...")
-                t0 = time.monotonic()
-                try:
-                    a_res = run_agent_on_task(
-                        task=task,
-                        llm=llm,
-                        kernel_dir=kernel_dir,
-                        build_dir=build_dir,
-                        output_test_path=a_test_path,
-                        max_turns=max_turns,
-                        jobs=jobs,
-                        timeout_sec=timeout_sec,
-                        evaluator_fn=evaluator_fn,
-                        verbose=True,
-                        include_driver_guide=include_driver_guide,
-                        coverage_target_pct=coverage_target_pct,
-                        mutation_guided=mutation_guided,
-                        max_mutation_probes=max_mutation_probes,
-                        mutation_probe_mutants=mutation_probe_mutants,
-                    )
-                except Exception as exc:
-                    print(f"  ⚠️ Agent runtime error on {task.task_id}: {exc}")
-                    a_res = _make_runtime_error_result("agent", task, llm, exc, time.monotonic() - t0)
-                a_traj_path.write_text(
-                    json.dumps(a_res.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
-                )
-                ev = a_res.eval_result
-                print(
-                    f"  -> Agent BEST: compiled={ev.compiled}, passed={ev.kunit_passed} "
-                    f"({ev.tests_passed}/{ev.tests_run}), line={ev.line_coverage_pct}%, "
-                    f"branch={ev.branch_coverage_pct}% (turns={a_res.turns_used}, evals={a_res.eval_calls})"
-                )
-            if a_res.model and a_res.model != "unknown":
-                detected_model = a_res.model
+            a_res = _run_mode_for_task(
+                mode_name="agent",
+                task=task,
+                test_path=output_dir / "agent_tests" / f"{task.task_id}_test.c",
+                traj_path=output_dir / "trajectories" / f"{task.task_id}_agent.json",
+                start_banner=f"[Agent] Running up to {max_turns} turns for {task.task_id} ...",
+                runner_call=lambda staging_p, t=task: run_agent_task(
+                    task=t,
+                    llm=llm,
+                    kernel_dir=Path(kernel_dir),
+                    build_dir=Path(build_dir),
+                    output_test_path=staging_p,
+                    evaluator_fn=effective_evaluator_fn,
+                    max_turns=max_turns,
+                    verbose=True,
+                    include_driver_guide=include_driver_guide,
+                    coverage_target_pct=coverage_target_pct,
+                    mutation_guided=mutation_guided,
+                    max_mutation_probes=max_mutation_probes,
+                    mutation_probe_mutants=mutation_probe_mutants,
+                    mutation_probe_fn=effective_mutation_probe_fn,
+                    generation_config=effective_gen_cfg,
+                ),
+            )
             agent_results.append(a_res)
 
         # Save live partial report after EVERY task so Colab disconnects never lose progress!
         _write_reports(
             output_dir=output_dir,
             backend=llm.backend_name,
-            model=detected_model,
+            model=fallback_model_label,
+            requested_model=requested_model,
             selection_label=selection_label,
             max_turns=max_turns,
             modes=modes,
             baseline_results=baseline_results,
             agent_results=agent_results,
+            expected_task_count=len(tasks),
         )
 
     report, md_text = _write_reports(
         output_dir=output_dir,
         backend=llm.backend_name,
-        model=detected_model,
+        model=fallback_model_label,
+        requested_model=requested_model,
         selection_label=selection_label,
         max_turns=max_turns,
         modes=modes,
         baseline_results=baseline_results,
         agent_results=agent_results,
+        expected_task_count=len(tasks),
     )
     print("\n" + md_text)
     return report
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run Phase 1 Baseline vs Agent KUnit experiments."
     )
@@ -547,7 +515,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=3,
         help="Maximum Dev-partition mutants tested per Stage 2 probe.",
     )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=DEFAULT_TEMPERATURE,
+        help=f"Sampling temperature passed to GenerationConfig (default: {DEFAULT_TEMPERATURE}).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Maximum generation tokens passed to GenerationConfig (default: {DEFAULT_MAX_TOKENS}).",
+    )
+    return parser
 
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     all_tasks = load_tasks(args.tasks)
@@ -574,24 +558,51 @@ def main(argv: Optional[List[str]] = None) -> int:
         api_key=args.api_key,
     )
 
-    run_benchmark_experiment(
-        tasks=selected,
-        llm=llm,
-        kernel_dir=Path(args.kernel_dir),
-        build_dir=Path(args.build_dir),
-        output_dir=Path(args.output_dir),
-        modes=modes,
-        max_turns=args.max_turns,
+    kdir = Path(args.kernel_dir)
+    bdir = Path(args.build_dir)
+    real_evaluator = bind_candidate_evaluator(
+        kernel_dir=kdir,
+        build_dir=bdir,
         jobs=args.jobs,
         timeout_sec=args.timeout,
-        selection_label=selection_label,
-        resume=not args.no_resume,
-        include_driver_guide=not args.no_driver_guide,
-        coverage_target_pct=args.coverage_target,
-        mutation_guided=args.mutation_guided,
-        max_mutation_probes=args.max_mutation_probes,
-        mutation_probe_mutants=args.mutation_probe_mutants,
+        subtract_boot_baseline=True,
+        collect_coverage=True,
     )
+    real_prober = bind_dev_mutation_prober(
+        kernel_dir=kdir,
+        build_dir=bdir,
+        jobs=args.jobs,
+        timeout_sec=args.timeout,
+    )
+
+    try:
+        run_benchmark_experiment(
+            tasks=selected,
+            llm=llm,
+            kernel_dir=kdir,
+            build_dir=bdir,
+            output_dir=Path(args.output_dir),
+            modes=modes,
+            max_turns=args.max_turns,
+            jobs=args.jobs,
+            timeout_sec=args.timeout,
+            selection_label=selection_label,
+            evaluator_fn=real_evaluator,
+            resume=not args.no_resume,
+            include_driver_guide=not args.no_driver_guide,
+            coverage_target_pct=args.coverage_target,
+            mutation_guided=args.mutation_guided,
+            max_mutation_probes=args.max_mutation_probes,
+            mutation_probe_mutants=args.mutation_probe_mutants,
+            mutation_probe_fn=real_prober,
+            generation_config=GenerationConfig(
+                temperature=args.temperature,
+                max_tokens=args.max_tokens,
+            ),
+        )
+    except (CheckpointConflictError, MixedExperimentError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -20,17 +20,51 @@ import datetime
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.benchmark.evaluate_kunit import EvalResult, evaluate_candidate
-from src.benchmark.tasks import KUnitTask, load_tasks
+from src.benchmark import evaluate_kunit as _evaluate_kunit_mod
+from src.benchmark.checkpoints import (
+    SCORING_PROTOCOL_VERSION,
+    CheckpointConflictError,
+    atomic_write_json,
+    read_and_verify_suite_file,
+)
+from src.benchmark.evaluate_kunit import evaluate_candidate
+from src.benchmark.executors import bind_target_path_evaluator
+from src.benchmark.reports import write_regression_report
+from src.benchmark.tasks import load_tasks
+from src.core import EvalResult, KUnitTask, RegressionEvalFn, TargetPathEvaluatorFn
+from src.evaluation.scoring import (
+    SCORING_RULES_VERSION,
+    assess_control_eval,
+    classify_fault_detection,
+    compute_score_pct,
+)
+from src.kernel.workspace import KernelWorkspace
+from src.resources import (
+    default_bench2_tasks_path,
+    default_regressions_path,
+    open_resource_path,
+    resolve_resource_path,
+)
+
+
+_ORIG_EVALUATE_CANDIDATE = evaluate_candidate
+
+
+def _dispatch_regression_evaluate_candidate(**kwargs: Any) -> EvalResult:
+    """Invoke evaluate_candidate while honoring patches on either regression_eval or evaluate_kunit."""
+    if evaluate_candidate is not _ORIG_EVALUATE_CANDIDATE:
+        return evaluate_candidate(**kwargs)
+    return _evaluate_kunit_mod.evaluate_candidate(**kwargs)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BENCH2_PATH = REPO_ROOT / "datasets" / "tasks" / "driver_kunit_bench_v2.jsonl"
-DEFAULT_REGRESSIONS_PATH = REPO_ROOT / "datasets" / "tasks" / "real_bug_regressions_6_12.jsonl"
+DEFAULT_BENCH2_PATH = default_bench2_tasks_path()
+DEFAULT_REGRESSIONS_PATH = default_regressions_path()
 
 
 @dataclasses.dataclass
@@ -53,17 +87,14 @@ class RegressionCase:
 
 
 def load_regression_cases(path: Path | str = DEFAULT_REGRESSIONS_PATH) -> List[RegressionCase]:
-    p = Path(path)
     cases: List[RegressionCase] = []
-    with p.open("r", encoding="utf-8") as fh:
-        for raw in fh:
-            raw = raw.strip()
-            if raw:
-                cases.append(RegressionCase.from_dict(json.loads(raw)))
+    with open_resource_path(path) as p:
+        with p.open("r", encoding="utf-8") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if raw:
+                    cases.append(RegressionCase.from_dict(json.loads(raw)))
     return cases
-
-
-RegressionEvalFn = Callable[[KUnitTask, str, Path], EvalResult]
 
 
 def evaluate_real_bug_regression(
@@ -76,17 +107,22 @@ def evaluate_real_bug_regression(
     jobs: Optional[int] = None,
     timeout_sec: int = 60,
     evaluator_fn: Optional[RegressionEvalFn] = None,
+    lock_mode: str = "wait",
+    lock_timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Evaluate whether a KUnit suite passes on the upstream-fixed driver and fails on buggy 6.12.0."""
     kernel_dir = Path(kernel_dir).resolve()
     build_dir = Path(build_dir).resolve()
     target_path = kernel_dir / task.target_file
-    if not target_path.exists():
-        raise FileNotFoundError(f"Target driver source not found: {target_path}")
 
     patch_path = Path(case.patch_file)
     if not patch_path.is_absolute():
-        patch_path = (Path(repo_root) / patch_path).resolve()
+        candidate = (Path(repo_root) / patch_path).resolve()
+        patch_path = (
+            candidate
+            if candidate.exists()
+            else resolve_resource_path(case.patch_file, repo_root=repo_root)
+        )
     if not patch_path.exists():
         raise FileNotFoundError(f"Regression patch not found: {patch_path}")
 
@@ -100,65 +136,84 @@ def evaluate_real_bug_regression(
             "fixed_passed": False,
             "buggy_caught": False,
             "status": "no_test_code",
+            "canonical_status": "control_failed",
+            "evidence_type": None,
+            "evidence_types": [],
+            "anomalies": [],
+            "exclusion_reason": "no_test_code",
+            "counts_as_valid": False,
+            "scoring_rules_version": SCORING_RULES_VERSION,
             "detail": "Empty candidate test suite.",
         }
 
-    def _run_eval() -> EvalResult:
-        if evaluator_fn is not None:
-            return evaluator_fn(task, test_code, target_path)
-        return evaluate_candidate(
-            task=task,
-            test_code=test_code,
+    bound_eval: TargetPathEvaluatorFn = (
+        evaluator_fn
+        if evaluator_fn is not None
+        else bind_target_path_evaluator(
             kernel_dir=kernel_dir,
             build_dir=build_dir,
             jobs=jobs,
             timeout_sec=timeout_sec,
             subtract_boot_baseline=False,
             collect_coverage=False,
+            lock_mode=lock_mode,
+            lock_timeout_sec=lock_timeout_sec,
+            runner=_dispatch_regression_evaluate_candidate,
         )
+    )
 
-    original_buggy_bytes = target_path.read_bytes()
-    patch_applied = False
+    def _run_eval() -> EvalResult:
+        return bound_eval(task, test_code, target_path)
 
-    try:
-        # 1. Apply upstream fix patch onto linux-6.12.0 -> test on FIXED driver
-        ap = subprocess.run(
-            ["patch", "-p1", "--batch", "--fuzz=0", "-i", str(patch_path)],
-            cwd=str(kernel_dir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if ap.returncode != 0:
-            return {
-                "regression_id": case.regression_id,
-                "task_id": case.task_id,
-                "commit_sha": case.commit_sha,
-                "subject": case.subject,
-                "patch_applied": False,
-                "fixed_passed": False,
-                "buggy_caught": False,
-                "status": "patch_failed",
-                "detail": ap.stdout[:240],
-            }
-        patch_applied = True
-        now = time.time() + 1.0
-        os.utime(target_path, (now, now))
+    workspace = KernelWorkspace(
+        kernel_dir=kernel_dir,
+        build_dir=build_dir,
+        lock_mode=lock_mode,
+        lock_timeout_sec=lock_timeout_sec,
+    )
+    target_obj_path = build_dir / task.target_obj
 
-        ev_fixed = _run_eval()
-        fixed_passed = bool(
-            ev_fixed.compiled and ev_fixed.kunit_passed and not ev_fixed.sanitizer_error
-        )
+    # Hold cross-process workspace locks from initial source check through patched (fixed)
+    # evaluation, atomic restore, AND unpatched (buggy) evaluation!
+    with workspace.acquire_lock(operation="evaluate_real_bug_regression"):
+        if not target_path.exists():
+            raise FileNotFoundError(f"Target driver source not found: {target_path}")
 
-        # 2. Restore original unpatched 6.12.0 driver -> test on BUGGY driver
-        target_path.write_bytes(original_buggy_bytes)
-        now2 = time.time() + 2.0
-        os.utime(target_path, (now2, now2))
-        (build_dir / task.target_obj).unlink(missing_ok=True)
+        # 1. Apply upstream fix patch onto linux-6.12.0 -> test on FIXED driver inside a
+        #    transactional workspace session so original bytes, permissions, mtime, target .o,
+        #    and any newly created .rej/.orig residues are ALWAYS cleaned in reverse order.
+        with workspace.apply_patch_session(
+            target_path=target_path,
+            patch_path=patch_path,
+            target_obj_path=target_obj_path,
+            operation="evaluate_real_bug_regression",
+        ) as patch_session:
+            if not patch_session.applied:
+                return {
+                    "regression_id": case.regression_id,
+                    "task_id": case.task_id,
+                    "commit_sha": case.commit_sha,
+                    "subject": case.subject,
+                    "patch_applied": False,
+                    "fixed_passed": False,
+                    "buggy_caught": False,
+                    "status": "patch_failed",
+                    "canonical_status": "control_failed",
+                    "evidence_type": None,
+                    "evidence_types": [],
+                    "anomalies": [],
+                    "exclusion_reason": "patch_failed",
+                    "counts_as_valid": False,
+                    "scoring_rules_version": SCORING_RULES_VERSION,
+                    "detail": patch_session.stdout[:240],
+                }
 
+            ev_fixed = _run_eval()
+            ctrl = assess_control_eval(ev_fixed)
+            fixed_passed = ctrl.valid
+
+        # 2. Original unpatched 6.12.0 driver has now been atomically restored with fresh mtime
+        #    and stale fixed `.o` removed -> check control and evaluate on BUGGY driver.
         if not fixed_passed:
             return {
                 "regression_id": case.regression_id,
@@ -169,28 +224,25 @@ def evaluate_real_bug_regression(
                 "fixed_passed": False,
                 "buggy_caught": False,
                 "status": "failed_on_fixed",
-                "detail": f"compiled={ev_fixed.compiled}, passed={ev_fixed.tests_passed}/{ev_fixed.tests_run}, panic={ev_fixed.kernel_panic}, san={ev_fixed.sanitizer_error}",
+                "canonical_status": "control_failed",
+                "control_reason_code": ctrl.reason_code,
+                "evidence_type": None,
+                "evidence_types": [],
+                "anomalies": list(ctrl.anomalies),
+                "exclusion_reason": ctrl.reason_code,
+                "counts_as_valid": False,
+                "scoring_rules_version": SCORING_RULES_VERSION,
+                "detail": (
+                    f"Control (fixed driver) invalid ({ctrl.reason_code}): {ctrl.reason} "
+                    f"[compiled={ev_fixed.compiled}, passed={ev_fixed.tests_passed}/{ev_fixed.tests_run}, "
+                    f"panic={ev_fixed.kernel_panic}, san={ev_fixed.sanitizer_error}]"
+                ),
             }
 
         ev_buggy = _run_eval()
-        buggy_caught = bool(
-            ev_buggy.compiled
-            and (not ev_buggy.kunit_passed or ev_buggy.kernel_panic or ev_buggy.sanitizer_error)
-        )
-        if not ev_buggy.compiled:
-            status = "buggy_uncompilable"
-            detail = (ev_buggy.gcc_errors[0] if ev_buggy.gcc_errors else "compile error")[:160]
-        elif buggy_caught:
-            status = "caught"
-            if ev_buggy.sanitizer_error:
-                detail = "caught via KASAN/UBSAN sanitizer"
-            elif ev_buggy.kernel_panic:
-                detail = "caught via kernel panic/BUG_ON"
-            else:
-                detail = f"caught by failed KUnit cases: {', '.join(ev_buggy.failed_cases[:3])}"
-        else:
-            status = "missed"
-            detail = f"missed ({ev_buggy.tests_passed}/{ev_buggy.tests_run} still passed on buggy 6.12.0)"
+        verdict = classify_fault_detection(ev_fixed, ev_buggy)
+        status = verdict.to_regression_status()
+        buggy_caught = verdict.status == "killed"
 
         return {
             "regression_id": case.regression_id,
@@ -201,14 +253,15 @@ def evaluate_real_bug_regression(
             "fixed_passed": True,
             "buggy_caught": buggy_caught,
             "status": status,
-            "detail": detail,
+            "canonical_status": verdict.status,
+            "evidence_type": verdict.evidence_type,
+            "evidence_types": list(verdict.evidence_types),
+            "anomalies": list(verdict.anomalies),
+            "exclusion_reason": verdict.exclusion_reason,
+            "counts_as_valid": verdict.counts_as_valid,
+            "scoring_rules_version": SCORING_RULES_VERSION,
+            "detail": verdict.reason,
         }
-    finally:
-        if patch_applied or target_path.read_bytes() != original_buggy_bytes:
-            target_path.write_bytes(original_buggy_bytes)
-            now3 = time.time() + 3.0
-            os.utime(target_path, (now3, now3))
-            (build_dir / task.target_obj).unlink(missing_ok=True)
 
 
 def run_regression_benchmark(
@@ -240,12 +293,78 @@ def run_regression_benchmark(
             "suites": {},
         }
         for sname, sdir in suite_dirs.items():
-            cand = Path(sdir) / f"{case.task_id}_test.c"
-            code = cand.read_text(encoding="utf-8") if cand.exists() else ""
-            row["suites"][sname] = evaluate_real_bug_regression(
+            suite_rec = read_and_verify_suite_file(sname, Path(sdir), case.task_id)
+            if suite_rec.status == "source_not_passed":
+                row["suites"][sname] = {
+                    "regression_id": case.regression_id,
+                    "task_id": case.task_id,
+                    "commit_sha": case.commit_sha,
+                    "subject": case.subject,
+                    "patch_applied": False,
+                    "fixed_passed": False,
+                    "buggy_caught": False,
+                    "suite_code_status": "source_not_passed",
+                    "status": "source_test_not_passed",
+                    "canonical_status": "control_failed",
+                    "evidence_type": None,
+                    "evidence_types": [],
+                    "anomalies": [],
+                    "exclusion_reason": "source_test_not_passed",
+                    "counts_as_valid": False,
+                    "scoring_rules_version": SCORING_RULES_VERSION,
+                    "detail": (
+                        f"Source evaluation did not pass ({suite_rec.source_detail}); "
+                        "no passing test was exported."
+                    ),
+                }
+                continue
+            if suite_rec.status == "missing":
+                row["suites"][sname] = {
+                    "regression_id": case.regression_id,
+                    "task_id": case.task_id,
+                    "commit_sha": case.commit_sha,
+                    "subject": case.subject,
+                    "patch_applied": False,
+                    "fixed_passed": False,
+                    "buggy_caught": False,
+                    "suite_code_status": "missing",
+                    "status": "missing_test_file",
+                    "canonical_status": "control_failed",
+                    "evidence_type": None,
+                    "evidence_types": [],
+                    "anomalies": [],
+                    "exclusion_reason": "missing_test_file",
+                    "counts_as_valid": False,
+                    "scoring_rules_version": SCORING_RULES_VERSION,
+                    "detail": f"Candidate test file not found: {suite_rec.path.name}",
+                }
+                continue
+            if suite_rec.status == "empty":
+                row["suites"][sname] = {
+                    "regression_id": case.regression_id,
+                    "task_id": case.task_id,
+                    "commit_sha": case.commit_sha,
+                    "subject": case.subject,
+                    "patch_applied": False,
+                    "fixed_passed": False,
+                    "buggy_caught": False,
+                    "suite_code_status": "empty",
+                    "status": "empty_test_file",
+                    "canonical_status": "control_failed",
+                    "evidence_type": None,
+                    "evidence_types": [],
+                    "anomalies": [],
+                    "exclusion_reason": "empty_test_file",
+                    "counts_as_valid": False,
+                    "scoring_rules_version": SCORING_RULES_VERSION,
+                    "detail": f"Candidate test file is empty: {suite_rec.path.name}",
+                }
+                continue
+
+            ev_row = evaluate_real_bug_regression(
                 case=case,
                 task=task,
-                test_code=code,
+                test_code=suite_rec.code,
                 kernel_dir=kernel_dir,
                 build_dir=build_dir,
                 repo_root=repo_root,
@@ -253,36 +372,20 @@ def run_regression_benchmark(
                 timeout_sec=timeout_sec,
                 evaluator_fn=evaluator_fn,
             )
+            ev_row["suite_code_status"] = "present"
+            ev_row["suite_code_sha256"] = suite_rec.content_sha256
+            row["suites"][sname] = ev_row
         results.append(row)
 
-    summary: Dict[str, Dict[str, Any]] = {}
-    total = len(cases)
-    for sname in suite_names:
-        fixed_ok = sum(1 for r in results if r["suites"][sname]["fixed_passed"])
-        caught = sum(1 for r in results if r["suites"][sname]["buggy_caught"])
-        summary[sname] = {
-            "total_regressions": total,
-            "fixed_passed": fixed_ok,
-            "real_bugs_caught": caught,
-            "catch_rate_pct": round((caught / total) * 100.0, 2) if total > 0 else 0.0,
-        }
-
-    report = {
-        "meta": {
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "suites": suite_names,
-            "total_regressions": total,
-        },
-        "summary": summary,
-        "results": results,
-    }
-    (output_dir / "regression_report.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    return write_regression_report(
+        output_dir=output_dir,
+        suite_names=suite_names,
+        total_regressions=len(cases),
+        results=results,
     )
-    return report
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Evaluate KUnit suites on real upstream Linux 6.12.y historical bug regressions."
     )
@@ -299,6 +402,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=60)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     tasks_by_id = {t.task_id: t for t in load_tasks(args.tasks)}
@@ -308,16 +416,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         name, p = spec.split("=", 1)
         suite_dirs[name.strip()] = Path(p.strip())
 
-    rep = run_regression_benchmark(
-        cases=cases,
-        tasks_by_id=tasks_by_id,
-        suite_dirs=suite_dirs,
+    bound_eval = bind_target_path_evaluator(
         kernel_dir=Path(args.kernel_dir),
         build_dir=Path(args.build_dir),
-        output_dir=Path(args.output_dir),
         jobs=args.jobs,
         timeout_sec=args.timeout,
+        subtract_boot_baseline=False,
+        collect_coverage=False,
+        runner=_dispatch_regression_evaluate_candidate,
     )
+    try:
+        rep = run_regression_benchmark(
+            cases=cases,
+            tasks_by_id=tasks_by_id,
+            suite_dirs=suite_dirs,
+            kernel_dir=Path(args.kernel_dir),
+            build_dir=Path(args.build_dir),
+            output_dir=Path(args.output_dir),
+            jobs=args.jobs,
+            timeout_sec=args.timeout,
+            evaluator_fn=bound_eval,
+        )
+    except CheckpointConflictError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(rep["summary"], indent=2))
     return 0
 

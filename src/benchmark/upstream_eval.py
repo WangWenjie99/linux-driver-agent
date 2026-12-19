@@ -16,16 +16,90 @@ import dataclasses
 import datetime
 import json
 import re
+import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.benchmark.evaluate_kunit import EvalResult, evaluate_candidate
-from src.benchmark.tasks import KUnitTask, load_tasks
+from src.benchmark import evaluate_kunit as _evaluate_kunit_mod
+from src.benchmark.checkpoints import (
+    CHECKPOINT_SCHEMA_VERSION,
+    SCORING_PROTOCOL_VERSION,
+    CheckpointConflictError,
+    atomic_write_json,
+    atomic_write_text,
+    build_upstream_checkpoint_config,
+    load_upstream_checkpoint,
+    publish_upstream_artifacts,
+    sha256_bytes,
+    sha256_file,
+    sha256_text,
+)
+from src.benchmark.evaluate_kunit import evaluate_candidate
+from src.benchmark.executors import bind_candidate_evaluator
+from src.benchmark.reports import (
+    reconstruct_upstream_report_from_checkpoints,
+    write_upstream_reports,
+)
+from src.benchmark.tasks import load_tasks
+from src.core import EvalResult, EvaluatorFn, KUnitTask, UpstreamEvalFn
+from src.resources import default_bench2_tasks_path
+
+
+_ORIG_EVALUATE_CANDIDATE = evaluate_candidate
+
+
+def _dispatch_upstream_evaluate_candidate(**kwargs: Any) -> EvalResult:
+    """Invoke evaluate_candidate while honoring patches on either upstream_eval or evaluate_kunit."""
+    if evaluate_candidate is not _ORIG_EVALUATE_CANDIDATE:
+        return evaluate_candidate(**kwargs)
+    return _evaluate_kunit_mod.evaluate_candidate(**kwargs)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BENCH2_PATH = REPO_ROOT / "datasets" / "tasks" / "driver_kunit_bench_v2.jsonl"
+DEFAULT_BENCH2_PATH = default_bench2_tasks_path()
 LOCAL_INCLUDE_RE = re.compile(r'^(\s*#\s*include\s*)"([^"]+)"(.*)$')
+
+
+def inspect_upstream_test_source(
+    kernel_dir: Path,
+    upstream_test_file: str,
+) -> Tuple[str, str, List[Dict[str, Any]]]:
+    """Read upstream KUnit C source, rewrite local `#include "..."`, and return source/header digests."""
+    kdir = Path(kernel_dir).resolve()
+    up_path = (kdir / upstream_test_file).resolve()
+    if not up_path.exists():
+        raise FileNotFoundError(f"Upstream KUnit test not found: {up_path}")
+
+    raw_bytes = up_path.read_bytes()
+    upstream_source_sha = sha256_bytes(raw_bytes)
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+
+    out_lines: List[str] = []
+    rewritten_includes: List[Dict[str, Any]] = []
+    for line in raw_text.splitlines():
+        m = LOCAL_INCLUDE_RE.match(line)
+        if m:
+            prefix, rel_hdr, suffix = m.group(1), m.group(2), m.group(3)
+            cand = (up_path.parent / rel_hdr).resolve()
+            exists = cand.exists() and cand.is_file()
+            try:
+                resolved_rel = str(cand.relative_to(kdir)).replace("\\", "/")
+            except ValueError:
+                resolved_rel = cand.name
+            rewritten_includes.append(
+                {
+                    "include": rel_hdr,
+                    "resolved_path": resolved_rel if exists else None,
+                    "exists": exists,
+                    "sha256": sha256_file(cand) if exists else None,
+                }
+            )
+            if exists:
+                out_lines.append(f'{prefix}"{cand}"{suffix}')
+                continue
+        out_lines.append(line)
+    prepared_code = "\n".join(out_lines) + "\n"
+    return prepared_code, upstream_source_sha, rewritten_includes
 
 
 def prepare_upstream_test_source(kernel_dir: Path, upstream_test_file: str) -> str:
@@ -34,26 +108,8 @@ def prepare_upstream_test_source(kernel_dir: Path, upstream_test_file: str) -> s
     Rewriting local includes to resolved absolute paths lets the upstream test compile cleanly
     inside our unified evaluator slot without mutating the kernel's Kconfig or Makefiles.
     """
-    kdir = Path(kernel_dir).resolve()
-    up_path = (kdir / upstream_test_file).resolve()
-    if not up_path.exists():
-        raise FileNotFoundError(f"Upstream KUnit test not found: {up_path}")
-
-    raw_text = up_path.read_text(encoding="utf-8", errors="replace")
-    out_lines: List[str] = []
-    for line in raw_text.splitlines():
-        m = LOCAL_INCLUDE_RE.match(line)
-        if m:
-            prefix, rel_hdr, suffix = m.group(1), m.group(2), m.group(3)
-            cand = (up_path.parent / rel_hdr).resolve()
-            if cand.exists():
-                out_lines.append(f'{prefix}"{cand}"{suffix}')
-                continue
-        out_lines.append(line)
-    return "\n".join(out_lines) + "\n"
-
-
-UpstreamEvalFn = Callable[[KUnitTask, str], EvalResult]
+    prepared_code, _, _ = inspect_upstream_test_source(kernel_dir, upstream_test_file)
+    return prepared_code
 
 
 def evaluate_upstream_human_baseline(
@@ -65,8 +121,12 @@ def evaluate_upstream_human_baseline(
     timeout_sec: int = 90,
     resume: bool = True,
     evaluator_fn: Optional[UpstreamEvalFn] = None,
+    on_conflict: str = "error",
 ) -> Dict[str, Any]:
     """Evaluate all tasks that have an upstream Linux KUnit reference test and export suites."""
+    if on_conflict not in ("error", "rerun"):
+        raise ValueError(f"Unsupported on_conflict policy: {on_conflict!r}")
+
     kdir = Path(kernel_dir).resolve()
     bdir = Path(build_dir).resolve()
     out_dir = Path(output_dir)
@@ -79,34 +139,73 @@ def evaluate_upstream_human_baseline(
     up_tasks = [t for t in tasks if t.has_upstream_kunit and t.upstream_test_file]
     rows: List[Dict[str, Any]] = []
 
-    def _run_eval(task_obj: KUnitTask, code: str) -> EvalResult:
-        if evaluator_fn is not None:
-            return evaluator_fn(task_obj, code)
-        return evaluate_candidate(
-            task=task_obj,
-            test_code=code,
+    bound_eval: EvaluatorFn = (
+        evaluator_fn
+        if evaluator_fn is not None
+        else bind_candidate_evaluator(
             kernel_dir=kdir,
             build_dir=bdir,
             jobs=jobs,
             timeout_sec=timeout_sec,
+            subtract_boot_baseline=True,
+            collect_coverage=True,
+            runner=_dispatch_upstream_evaluate_candidate,
         )
+    )
+
+    def _run_eval(task_obj: KUnitTask, code: str) -> EvalResult:
+        return bound_eval(task_obj, code)
 
     for idx, task in enumerate(up_tasks, start=1):
         assert task.upstream_test_file is not None
         cache_path = per_task_dir / f"{task.task_id}.json"
         test_out = suites_dir / f"{task.task_id}_test.c"
 
-        if resume and cache_path.exists():
-            rec = json.loads(cache_path.read_text(encoding="utf-8"))
-            rows.append(rec)
-            print(
-                f"[Human {idx}/{len(up_tasks)}] Resumed {task.task_id}: "
-                f"compiled={rec['compiled']}, passed={rec['kunit_passed']}, "
-                f"line={rec['line_coverage_pct']}%, target_line={rec['target_line_coverage_pct']}%"
-            )
-            continue
+        # Inspect upstream source + rewritten local headers BEFORE checking cache
+        code, upstream_src_sha, rewritten_includes = inspect_upstream_test_source(
+            kdir, task.upstream_test_file
+        )
+        expected_cfg = build_upstream_checkpoint_config(
+            task=task,
+            kernel_dir=kdir,
+            build_dir=bdir,
+            upstream_source_sha256=upstream_src_sha,
+            prepared_code_sha256=sha256_text(code),
+            rewritten_local_includes=rewritten_includes,
+            timeout_sec=timeout_sec,
+            evaluator_fn=evaluator_fn,
+        )
 
-        code = prepare_upstream_test_source(kdir, task.upstream_test_file)
+        if resume:
+            outcome = load_upstream_checkpoint(
+                cache_path=cache_path,
+                test_out_path=test_out,
+                prepared_code=code,
+                expected_config=expected_cfg,
+                restore_missing_test=True,
+            )
+            if outcome.status == "hit" and outcome.payload is not None:
+                rec = outcome.payload
+                rows.append(rec)
+                if outcome.restored_test_file:
+                    print(
+                        f"[Human {idx}/{len(up_tasks)}] Regenerated missing {test_out.name} "
+                        f"from verified upstream source."
+                    )
+                print(
+                    f"[Human {idx}/{len(up_tasks)}] Resumed {task.task_id}: "
+                    f"compiled={rec['compiled']}, passed={rec['kunit_passed']}, "
+                    f"line={rec['line_coverage_pct']}%, target_line={rec['target_line_coverage_pct']}%"
+                )
+                continue
+            if outcome.status != "missing":
+                if on_conflict == "error":
+                    raise outcome.to_conflict_error(task.task_id, "upstream_human")
+                print(
+                    f"[Human {idx}/{len(up_tasks)}] Invalidating cached {task.task_id} "
+                    f"({outcome.status}: {outcome.reason}); re-evaluating."
+                )
+
         # Upstream tests are almost always standalone KUnit C files; try standalone first,
         # falling back to in_file_include if standalone fails to compile.
         primary_mode = "standalone"
@@ -119,9 +218,6 @@ def evaluate_upstream_human_baseline(
             if ev_alt.compiled:
                 ev = ev_alt
                 used_mode = "in_file_include"
-
-        if ev.compiled and ev.kunit_passed:
-            test_out.write_text(code, encoding="utf-8")
 
         rec = {
             "task_id": task.task_id,
@@ -136,14 +232,24 @@ def evaluate_upstream_human_baseline(
             "tests_passed": ev.tests_passed,
             "tests_failed": ev.tests_failed,
             "line_coverage_pct": ev.line_coverage_pct,
+            "lines_total": ev.lines_total,
             "branch_coverage_pct": ev.branch_coverage_pct,
             "target_line_coverage_pct": ev.target_line_coverage_pct,
             "target_branch_coverage_pct": ev.target_branch_coverage_pct,
             "target_lines_total": ev.target_lines_total,
+            "coverage_status": ev.coverage_status,
+            "execution_status": ev.execution_status,
+            "test_status": ev.test_status,
             "gcc_errors": ev.gcc_errors[:5],
             "notes": ev.notes,
         }
-        cache_path.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        publish_upstream_artifacts(
+            rec=rec,
+            prepared_code=code,
+            config=expected_cfg,
+            cache_path=cache_path,
+            test_out_path=test_out,
+        )
         rows.append(rec)
         print(
             f"[Human {idx}/{len(up_tasks)}] {task.task_id} ({used_mode}): "
@@ -151,80 +257,11 @@ def evaluate_upstream_human_baseline(
             f"line={ev.line_coverage_pct}%, target_line={ev.target_line_coverage_pct}%"
         )
 
-    n = len(rows)
-    compiled_cnt = sum(1 for r in rows if r["compiled"])
-    passed_cnt = sum(1 for r in rows if r["kunit_passed"])
-    passing_rows = [r for r in rows if r["kunit_passed"]]
-    pn = len(passing_rows)
-
-    summary = {
-        "tasks_total": n,
-        "compiled_count": compiled_cnt,
-        "passed_count": passed_cnt,
-        "compile_rate_pct": round((compiled_cnt / n) * 100.0, 2) if n else 0.0,
-        "pass_rate_pct": round((passed_cnt / n) * 100.0, 2) if n else 0.0,
-        "avg_line_coverage_on_passing_pct": (
-            round(sum(r["line_coverage_pct"] for r in passing_rows) / pn, 2) if pn else 0.0
-        ),
-        "avg_target_line_coverage_on_passing_pct": (
-            round(
-                sum(
-                    (
-                        r["target_line_coverage_pct"]
-                        if r.get("target_lines_total", 0) > 0
-                        else r["line_coverage_pct"]
-                    )
-                    for r in passing_rows
-                )
-                / pn,
-                2,
-            )
-            if pn
-            else 0.0
-        ),
-    }
-
-    report = {
-        "meta": {
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "tasks_evaluated": n,
-        },
-        "summary": summary,
-        "results": rows,
-    }
-    (out_dir / "human_baseline_report.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-    md_lines = [
-        "# Upstream Linux 6.12 Human Maintainer KUnit Reference Report",
-        "",
-        f"- **Evaluated**: `{n}` upstream-reference tasks (`{passed_cnt}/{n}` compiled & passed in unified harness)",
-        f"- **Avg File Line Coverage (passing)**: `{summary['avg_line_coverage_on_passing_pct']}%`",
-        f"- **Avg Target-Function Line Coverage (passing)**: `{summary['avg_target_line_coverage_on_passing_pct']}%`",
-        "",
-        "| Tier | Task ID | Upstream Test | Mode | Status | File Line% | Target Line% | Branch% |",
-        "| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
-    ]
-    for r in rows:
-        st = (
-            f"PASS({r['tests_passed']}/{r['tests_run']})"
-            if r["kunit_passed"]
-            else ("COMPILE_FAIL" if not r["compiled"] else f"FAIL({r['tests_passed']}/{r['tests_run']})")
-        )
-        t_cov = (
-            f"{r['target_line_coverage_pct']}%"
-            if r.get("target_lines_total", 0) > 0
-            else f"{r['line_coverage_pct']}%"
-        )
-        md_lines.append(
-            f"| `{r['tier']}` | `{r['task_id']}` | `{r['upstream_test_file']}` | `{r['used_integration_mode']}` | "
-            f"{st} | {r['line_coverage_pct']}% | {t_cov} | {r['branch_coverage_pct']}% |"
-        )
-    (out_dir / "human_baseline_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    report, _ = write_upstream_reports(out_dir, rows)
     return report
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Evaluate upstream Linux 6.12 human-written KUnit tests as a reference upper bound."
     )
@@ -235,18 +272,37 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--no-resume", action="store_true")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     tasks = load_tasks(args.tasks)
-    rep = evaluate_upstream_human_baseline(
-        tasks=tasks,
+    bound_eval = bind_candidate_evaluator(
         kernel_dir=Path(args.kernel_dir),
         build_dir=Path(args.build_dir),
-        output_dir=Path(args.output_dir),
         jobs=args.jobs,
         timeout_sec=args.timeout,
-        resume=not args.no_resume,
+        subtract_boot_baseline=True,
+        collect_coverage=True,
+        runner=_dispatch_upstream_evaluate_candidate,
     )
+    try:
+        rep = evaluate_upstream_human_baseline(
+            tasks=tasks,
+            kernel_dir=Path(args.kernel_dir),
+            build_dir=Path(args.build_dir),
+            output_dir=Path(args.output_dir),
+            jobs=args.jobs,
+            timeout_sec=args.timeout,
+            resume=not args.no_resume,
+            evaluator_fn=bound_eval,
+        )
+    except CheckpointConflictError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(rep["summary"], indent=2))
     return 0
 

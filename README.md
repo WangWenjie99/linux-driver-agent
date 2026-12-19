@@ -180,7 +180,7 @@ linux-driver-agent prepare \
     --kernel-dir /path/to/linux-6.12 \
     --build-dir /path/to/.kunit_v2 \
     --tasks datasets/tasks/driver_kunit_bench_v2.jsonl \
-    --kunitconfig configs/v1_1_bench2.kunitconfig
+    --base-config configs/v1_1_bench2.kunitconfig
 
 # Step 2: Run Agent v4 (--mutation-guided) across DriverKUnit-Bench 2.0 (checkpoint-resumable)
 export DEEPSEEK_API_KEY="your-api-key"

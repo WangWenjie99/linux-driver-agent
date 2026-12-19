@@ -44,7 +44,7 @@ Run `linux-driver-agent <command> --help` for command-specific flags.
 """
 
 
-def _run_analyze_cli(argv: List[str]) -> int:
+def build_analyze_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="linux-driver-agent analyze",
         description="Statically analyze any Linux driver .c file for KUnit integration.",
@@ -52,6 +52,31 @@ def _run_analyze_cli(argv: List[str]) -> int:
     parser.add_argument("target_file", help="Relative driver path inside kernel-dir (e.g. drivers/hwmon/tmp102.c)")
     parser.add_argument("--kernel-dir", required=True, help="Path to unpacked Linux kernel source tree")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit full JSON analysis")
+    return parser
+
+
+def parse_cli_args(argv: List[str]) -> tuple[str, argparse.Namespace]:
+    """Independently parse any `linux-driver-agent <command> [args...]` invocation without executing it."""
+    if not argv:
+        raise ValueError("Empty CLI arguments")
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "analyze":
+        return cmd, build_analyze_parser().parse_args(rest)
+    if cmd in ("list-tasks", "prepare", "evaluate", "smoke-test"):
+        return cmd, evaluate_kunit.build_parser().parse_args([cmd] + rest)
+    if cmd == "run":
+        return cmd, run_experiment.build_parser().parse_args(rest)
+    if cmd == "mutate":
+        return cmd, mutation_eval.build_parser().parse_args(rest)
+    if cmd == "regress":
+        return cmd, regression_eval.build_parser().parse_args(rest)
+    if cmd == "upstream-eval":
+        return cmd, upstream_eval.build_parser().parse_args(rest)
+    raise ValueError(f"Unknown command: '{cmd}'")
+
+
+def _run_analyze_cli(argv: List[str]) -> int:
+    parser = build_analyze_parser()
     args = parser.parse_args(argv)
 
     analysis = analyze_driver_file(Path(args.kernel_dir), args.target_file)

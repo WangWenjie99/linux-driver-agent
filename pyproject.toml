@@ -38,9 +38,30 @@ Homepage = "https://github.com/WangWenjie99/linux-driver-agent"
 Repository = "https://github.com/WangWenjie99/linux-driver-agent"
 Issues = "https://github.com/WangWenjie99/linux-driver-agent/issues"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["src*"]
+[tool.setuptools]
+packages = [
+    "src",
+    "src.agent",
+    "src.benchmark",
+    "src.core",
+    "src.evaluation",
+    "src.kernel",
+    "src.llm",
+    "src.prompts",
+    "src.tools",
+    "src._bundled_configs",
+    "src._bundled_tasks",
+    "src._bundled_regressions",
+]
+
+[tool.setuptools.package-dir]
+"src" = "src"
+"src._bundled_configs" = "configs"
+"src._bundled_tasks" = "datasets/tasks"
+"src._bundled_regressions" = "datasets/regressions_6_12"
 
 [tool.setuptools.package-data]
 "src.prompts" = ["*.md"]
+"src._bundled_configs" = ["*.kunitconfig"]
+"src._bundled_tasks" = ["*.jsonl"]
+"src._bundled_regressions" = ["*.patch"]

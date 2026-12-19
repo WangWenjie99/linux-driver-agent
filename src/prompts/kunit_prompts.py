@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import List
 
-from src.benchmark.tasks import KUnitTask
+from src.core import KUnitTask
 
 DRIVER_GUIDE_PATH = Path(__file__).with_name("kunit_driver_guide.md")
 

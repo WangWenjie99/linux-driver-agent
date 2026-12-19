@@ -22,17 +22,36 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run full unit test suite
-        run: python3 -m unittest discover -s tests -v
+      - name: Run full offline unit test suite
+        run: python3 -B -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Verify CLI entrypoint and dataset/notebook integrity
         run: |
-          python3 -m src.cli --help
-          python3 -m src.cli list-tasks
-          python3 -c "
+          python3 -B -m src.cli --help
+          python3 -B -m src.cli list-tasks
+          python3 -B -c "
           import json, glob
           for nb in sorted(glob.glob('notebooks/*.ipynb')):
               data = json.load(open(nb, encoding='utf-8'))
               assert 'cells' in data and len(data['cells']) > 0, nb
               print('Valid notebook:', nb, len(data['cells']), 'cells')
           "
+
+      - name: Build wheel and run out-of-repo isolated venv smoke test
+        run: |
+          set -eu
+          TEMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEMP_DIR"' EXIT
+          python3 -m venv "$TEMP_DIR/build-venv"
+          "$TEMP_DIR/build-venv/bin/python" -m pip install --upgrade pip setuptools wheel
+          "$TEMP_DIR/build-venv/bin/python" -m pip wheel --no-index --no-deps --no-build-isolation . -w "$TEMP_DIR/dist"
+          python3 -m venv "$TEMP_DIR/venv"
+          cd "$TEMP_DIR"
+          unset PYTHONPATH
+          "$TEMP_DIR/venv/bin/python" -m pip install --no-index --no-deps "$TEMP_DIR"/dist/*.whl
+          "$TEMP_DIR/venv/bin/linux-driver-agent" --help
+          OUT="$("$TEMP_DIR/venv/bin/linux-driver-agent" list-tasks)"
+          echo "$OUT" | grep -q "Total tasks: 16"
+          OUT_MOD="$("$TEMP_DIR/venv/bin/python" -I -m src.cli list-tasks)"
+          echo "$OUT_MOD" | grep -q "Total tasks: 16"
+          "$TEMP_DIR/venv/bin/linux-driver-agent" list-tasks --tasks datasets/tasks/driver_kunit_bench_v2.jsonl | grep -q "Total tasks: 40"
