@@ -7,53 +7,56 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
-让 AI 直接写 Linux 驱动测试，大多数连编译都过不了。就算勉强跑通了，往往也只是走个过场，真出 Bug 根本拦不住。
+Linux-Driver-Agent 为 Linux 驱动生成 KUnit 测试。它把每份候选测试编进 Linux 6.12，用 QEMU 启动内核，再把编译错误、测试失败和覆盖率反馈给模型。
 
-测试跑绿不等于代码测到位了。Linux-Driver-Agent 直接把模型放进真实的 Linux 6.12 内核和 QEMU 里跑：看报错自己修、看覆盖率自己补，跑通之后再故意往驱动里埋 Bug 反向考它。但凡有 Bug 蒙混过关，就继续补强断言，直到真能抓虫为止。
+在 40 道评测题中，模型单次生成的测试有 **2 套通过**，使用 Agent 后有 **30 套通过**。为了检验测试能否发现错误，评测器还会故意改动驱动，观察哪些改动能触发测试失败。
 
 ## 功能
 
-- **只看驱动，不抄答案。** 自动读取驱动源码、头文件和构建配置，同时屏蔽内核自带的参考测试文件，防止模型直接照搬现成代码。
-- **私有 `static` 函数照测不误，不留痕迹。** 真实外设驱动的核心逻辑大多藏在外部调不到的 `static` 函数里。工具在测试期间临时挂载，跑完后按字节无损还原原文件，就算编译中途报错也不会弄脏源码树。
-- **跑在真正的 Linux 6.12 内核里。** 首次打好基础镜像后（约 15 分钟，可缓存为 79.5 MB 压缩包复用），后面每轮大约 25 秒增量编译、4 秒 QEMU 启动出结果。普通 Linux 机器或者免费 Google Colab CPU 就能跑。
-- **故意埋 Bug 来考验测试质量。** 测试全绿且覆盖率达标后，系统会往驱动里注入常见驱动错误（位判断写反、漏返错误码、边界差一等）。只要有假 Bug 逃逸，Agent 就会补强断言；最终打分用的是另一批模型完全没见过的盲测 Bug。
-- **结果扎实、可复现。** 覆盖率会自动扣掉内核开机自己走过的代码；超时且没有明确失败证据的测试不会算成“抓到 Bug”；断点带配置指纹，换模型或改参数不会静默混用旧结果；多进程并行自带文件锁防冲突。
-- **零外部依赖，模型随便换。** 纯 Python 3.10+ 标准库实现，自带 187 项离线单元测试。支持 DeepSeek、Gemini、Colab AI，以及任何本地 OpenAI 兼容服务（`vLLM`、Ollama）。
+- **分析驱动。** Agent 可以读取驱动源码、头文件和构建配置。文件工具会限制对内核已有测试的访问。
+- **测试私有函数。** 为调用 `static` 函数，评测器会临时在驱动里引入测试代码。评测结束后恢复原文件，编译失败时也会回滚。
+- **根据变异测试改进断言。** 每个故意改错的驱动版本叫作一个变异体。Agent 可在预算内用开发集变异体改进测试，最终评分使用单独的盲测集。
+- **支持复验和续跑。** 评测器记录启动覆盖率，标记不完整的运行，检查断点与配置是否匹配，并为共享构建目录加锁。
+- **支持多种模型。** 离线核心仅依赖 Python 3.10+ 标准库，可接入 DeepSeek、Gemini、Colab AI 或本地 OpenAI 兼容服务。
 
 ## 实测结果
 
-在 **40 个真实 Linux 6.12 驱动**上实测（覆盖 `rtc`、`clk`、`drm`、`usb`、`regmap`、`iio`、`thermal`、`input`、`gpio`、`hwmon`、`power`、`i2c`、`spi`、`pwm`、`hid`、`net/phy`、`lib` 等 16+ 子系统），使用 DeepSeek（`deepseek-chat`，最多 14 轮），在 **176 个未见过的盲测 Bug** 上验收：
+以下数据来自 S7 重构前的 [v1.2 实验](experiments/V1_2_BENCH2_AGENT_V4_REPORT.md)。实验使用 DeepSeek（请求模型 `deepseek-chat`，报告记录 `deepseek-flash`），每题最多 14 轮，共 40 道 Linux 6.12 驱动任务。其中 16 题有上游 KUnit 测试可作对照。
 
-| 指标 | 大模型单次裸写 | Linux 原厂人工测试 *(16 个驱动)* | Linux-Driver-Agent |
+| 指标 | 模型单次生成 | 上游 KUnit 测试 | Linux-Driver-Agent |
 | :--- | :---: | :---: | :---: |
-| 编译通过 | 27.5% (11/40) | 87.5% (14/16) | **97.5% (39/40)** |
-| 全部测试通过 | 5.0% (2/40) | 87.5% (14/16) | **75.0% (30/40)** |
-| 目标函数行覆盖率 | 20.8% | 58.1% *(通过题)* | **81.9%** |
-| 盲测抓 Bug 率（通过驱动） | 60.0% (3/5) | 37.3% (22/59) | **72.1% (93/129)** |
-| 盲测抓 Bug 率（全部 40 驱动） | 1.7% (3/176) | 12.5% (22/176) | **52.8% (93/176)** |
+| 编译通过率 | 27.5% (11/40) | 87.5% (14/16) | **97.5% (39/40)** |
+| KUnit 通过率 | 5.0% (2/40) | 87.5% (14/16) | **75.0% (30/40)** |
+| 目标函数行覆盖率 | 20.8% | 58.1%（14 道通过题） | **81.9%** |
+| 盲测变异体检出率（仅通过题） | 60.0% (3/5) | 37.3% (22/59) | **72.1% (93/129)** |
+| 盲测变异体检出率（全部 40 题） | 1.7% (3/176) | 12.5% (22/176) | **52.8% (93/176)** |
 
-在双方都通过的 11 个驱动（45 个盲测 Bug）上，Linux-Driver-Agent 抓出 **66.7% (30/45)**，原厂维护者手写测试为 **44.4% (20/45)**，7 胜 4 平 0 负。其中既超过了 Linux 官方 396 条用例的 `regmap-kunit.c`（60% vs 40%），也在 `hid-uclogic-core` 上达到原厂 3 倍的抓错率（60% vs 20%）。
+[逐题明细](experiments/v1_2_bench2_heldout_mutation/mutation_report.md)共列出 177 个盲测变异体。按 v1.2 计分规则，`v2_hard_hid_uclogic_params` 的 5 个变异体中有 4 个计入分母，因此全量评分使用 176 个。某题没有对应测试或测试未通过时，该题检出数为零。
 
-在开发期间从未接触过的 `drivers/pwm/core.c` 上，Agent 基于修复版 `6.12.y` 用 10 轮生成了测试套件，放到有缺陷的 Linux `6.12.0` 上运行，直接抓出了上游真实 Bug `d526e11ab274`（*"pwm: Fix invalid state detection"*）。
+在双方都通过的 11 题中，Agent 检出 **30/45** 个变异体，上游测试检出 **20/45** 个。逐题比较，Agent 有 7 题检出更多，4 题持平。
+
+另一次真实缺陷回归实验中，Agent 在已修复的 `drivers/pwm/core.c` 上生成测试，再到 Linux 6.12.0 上运行，检出了补丁 [d526e11ab274](datasets/regressions_6_12/v2_hard_pwm_core_d526e11ab274.patch) 修复的问题。
 
 <details>
-<summary>查看分难度明细与完整实验报告</summary>
+<summary>查看按难度、测试集成方式和留出子系统划分的明细</summary>
 
-| 子集（40 题评测集） | 裸写通过率 | Agent 编译 / 通过 / 目标函数覆盖率 | 盲测抓 Bug 率 |
+| 子集 | 单次生成通过率 | Agent 编译率 / 通过率 / 文件行覆盖率 | 子集全量盲测变异体检出率 |
 | :--- | :---: | :---: | :---: |
-| Easy（8 个驱动） | 25.0% (2/8) | 100% / 100% / 98.8% | 82.8% (24/29) |
-| Medium（14 个驱动） | 0.0% (0/14) | 92.9% / 78.6% / 84.3% | 56.9% (33/58) |
-| Hard（18 个驱动） | 0.0% (0/18) | 100% / 61.1% / 72.5% | 40.5% (36/89) |
-| 私有 `static` 驱动（16 个） | 6.3% (1/16) | 93.8% / 81.3% / 64.1% | 72.6% (45/62，通过题) |
-| 未见子系统 `pwm` + `hid`（6 个） | 0.0% (0/6) | 100% / 83.3% / 76.8% | 57.1% (16/28；PWM 86.7%) |
+| 简单（8 题） | 25.0% (2/8) | 100% / 100% / 98.8% | 82.8% (24/29) |
+| 中等（14 题） | 0.0% (0/14) | 92.9% / 78.6% / 79.6% | 56.9% (33/58) |
+| 困难（18 题） | 0.0% (0/18) | 100% / 61.1% / 54.3% | 40.4% (36/89) |
+| 内嵌测试（16 题） | 6.3% (1/16) | 93.8% / 81.3% / 58.3% | 58.3% (42/72) |
+| 留出子系统 `pwm` 和 `hid`（6 题） | 0.0% (0/6) | 100% / 83.3% / 64.2% | 57.1% (16/28) |
 
-完整实验报告：[V1_2_BENCH2_AGENT_V4_REPORT.md](experiments/V1_2_BENCH2_AGENT_V4_REPORT.md) · [PHASE1_FINAL_REPORT.md](experiments/PHASE1_FINAL_REPORT.md)
+最后两行与难度分组有重叠。按[题库](datasets/tasks/driver_kunit_bench_v2.jsonl)中的 `integration_mode=in_file_include` 筛选后，只统计测试通过的 13 题，Agent 检出 **42/59（71.2%）** 个有效变异体。这里依据逐题明细更正了历史汇总中的 45/62。
+
+[逐题覆盖率](experiments/v1_2_bench2_deepseek_agent_v4/report.md) · [上游测试结果](experiments/v1_2_human_upstream_ref/human_baseline_report.md) · [早期实验报告](experiments/PHASE1_FINAL_REPORT.md)
 
 </details>
 
 ## 安装
 
-macOS 和 Linux 均可直接跑离线测试与静态驱动分析。真实内核运行需要 Linux 环境（或免费 Google Colab CPU），安装 `gcc`、`qemu-system-x86_64`、`lcov`、`busybox-static` 和 `cpio`。
+macOS 和 Linux 都能运行离线测试和驱动分析。编译运行内核需要 Linux 环境、[Linux 6.12 源码](https://www.kernel.org/)、内核构建依赖、`qemu-system-x86_64`、`lcov`、`busybox-static` 和 `cpio`。下方 DeepSeek 示例会调用模型 API，可能产生费用。
 
 ```bash
 git clone https://github.com/WangWenjie99/linux-driver-agent.git
@@ -62,8 +65,8 @@ cd linux-driver-agent
 # 运行全部 187 项离线单测（无需内核源码或 API Key）
 python3 -m unittest discover -s tests -p "test_*.py"
 
-# 安装命令行工具（零第三方依赖）
-pip install -e .
+# 安装核心命令行工具。如需 Gemini 后端，改用 python3 -m pip install -e ".[gemini]"
+python3 -m pip install -e .
 ```
 
 ## 使用
@@ -75,7 +78,7 @@ linux-driver-agent list-tasks --tasks datasets/tasks/driver_kunit_bench_v2.jsonl
 linux-driver-agent analyze drivers/hwmon/tmp102.c --kernel-dir /path/to/linux-6.12
 ```
 
-在真实 Linux 6.12 内核上跑完整流程（也可以直接用 Google Colab 打开 [notebooks/06_v1_2_bench2_agent_v4_full.ipynb](notebooks/06_v1_2_bench2_agent_v4_full.ipynb)）：
+以下命令在 Linux 上执行。请在生成测试前设置环境变量 `DEEPSEEK_API_KEY`。如使用 Colab，[Notebook 06](notebooks/06_v1_2_bench2_agent_v4_full.ipynb) 需要先在 Google Drive 中准备项目文件和内核缓存，并在 Colab Secrets 中配置密钥。直接使用 Linux 命令行则可以从源码构建，无需预编译缓存。
 
 ```bash
 # 1. 一次性编译可复用的 Linux 6.12 基础内核镜像
@@ -86,7 +89,7 @@ linux-driver-agent prepare \
     --base-config configs/v1_1_bench2.kunitconfig
 
 # 2. 运行 Agent 自动生成并加固测试
-export DEEPSEEK_API_KEY="your-api-key"
+: "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY before running the agent}"
 linux-driver-agent run \
     --tasks datasets/tasks/driver_kunit_bench_v2.jsonl \
     --kernel-dir /path/to/linux-6.12 \
@@ -96,7 +99,7 @@ linux-driver-agent run \
     --mode agent --tier all --max-turns 14 \
     --mutation-guided --max-mutation-probes 2 --mutation-probe-mutants 3
 
-# 3. 用未见过的盲测 Bug 验收抓错能力
+# 3. 用留出的盲测变异体评估测试的检错能力
 linux-driver-agent mutate \
     --tasks datasets/tasks/driver_kunit_bench_v2.jsonl \
     --kernel-dir /path/to/linux-6.12 \

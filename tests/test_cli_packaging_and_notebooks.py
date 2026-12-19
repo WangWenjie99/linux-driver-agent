@@ -126,6 +126,12 @@ class TestS6BCLIPackagingAndNotebooks(unittest.TestCase):
 
         invocations = _extract_readme_cli_invocations(readme_text)
         self.assertGreaterEqual(len(invocations), 5)
+        chinese_readme = (REPO_ROOT / "README_CN.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            _extract_readme_cli_invocations(chinese_readme),
+            invocations,
+            "Both READMEs should demonstrate the same CLI commands and arguments",
+        )
 
         seen_cmds: set[str] = set()
         for argv in invocations:

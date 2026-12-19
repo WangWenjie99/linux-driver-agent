@@ -7,53 +7,56 @@
 
 [English](README.md) · [简体中文](README_CN.md)
 
-Most AI-generated Linux driver tests don't compile. The few that do usually pass without catching a single bug.
+Linux-Driver-Agent generates KUnit tests for Linux drivers. It builds each candidate against Linux 6.12, boots it in QEMU, and feeds compiler errors, test failures and coverage back to the model.
 
-A green test run is not the same as a good test. Linux-Driver-Agent puts the model inside a real Linux 6.12 kernel build and QEMU loop, feeds back real compiler errors, crashes, and line coverage, and then breaks the driver on purpose to test the tests. If an injected bug slips through, the agent keeps going until it catches it.
+In a 40-task benchmark, **30 generated suites passed** with the agent, compared with **2** using a single model response. To check whether those tests detect faults, the evaluator also runs them against deliberately modified drivers.
 
 ## What it does
 
-- **Reads the driver, not the answers.** Inspects the driver source, headers, and build config while blocking Linux's own existing test files so the model can't copy them.
-- **Tests private functions without editing your code.** Real peripheral drivers keep most of their logic in `static` functions. The runner mounts tests temporarily at build time and restores every file byte-for-byte afterward, even if a build fails midway.
-- **Runs against a real Linux 6.12 kernel.** After a one-time base build (~15 min, reusable as a 79.5 MB cache), each test cycle takes about 25 seconds to compile and 4 seconds to boot in QEMU. Works on Linux or a free Google Colab CPU.
-- **Breaks the driver to test the test.** Once tests pass and hit the coverage target, the agent injects realistic driver bugs (flipped bit checks, dropped error codes, off-by-one boundaries) and strengthens assertions whenever a bug survives. Final grading uses a separate, unseen set of bugs.
-- **Keeps runs honest and reproducible.** Strips kernel startup noise out of coverage, treats timeouts without failure proof as inconclusive instead of fake passes or fake bug kills, fingerprints checkpoints so models and configs never mix, and locks workspaces for safe parallel runs.
-- **Zero external dependencies.** Pure Python 3.10+ standard library core with 187 offline unit tests. Plugs into DeepSeek, Gemini, Colab AI, or any local OpenAI-compatible server (`vLLM`, Ollama).
+- **Driver analysis.** The agent reads driver source, headers and build configuration. Its file tools restrict access to existing kernel tests.
+- **Testing private functions.** For `static` functions, the runner temporarily includes test code in the driver and restores the original files after evaluation, including failed builds.
+- **Mutation feedback.** The agent uses a limited number of development mutants to improve assertions. A separate set of held-out mutants is reserved for grading.
+- **Reproducible runs.** The evaluator tracks boot coverage, flags incomplete results, checks checkpoint compatibility and locks shared build workspaces.
+- **Model support.** The offline core uses the Python 3.10+ standard library. Model options include DeepSeek, Gemini, Colab AI and local OpenAI-compatible servers.
 
 ## Results
 
-Tested on **40 real Linux 6.12 drivers** across 16+ subsystems (`rtc`, `clk`, `drm`, `usb`, `regmap`, `iio`, `thermal`, `input`, `gpio`, `hwmon`, `power`, `i2c`, `spi`, `pwm`, `hid`, `net/phy`, `lib`) using DeepSeek (`deepseek-chat`, 14 turns max) against **176 unseen bugs**.
+The [v1.2 experiment](experiments/V1_2_BENCH2_AGENT_V4_REPORT.md) used DeepSeek (`deepseek-chat`, reported as `deepseek-flash`) with up to 14 agent turns on 40 Linux 6.12 tasks. These historical results predate the S7 refactor. The upstream comparison covers 16 tasks with available KUnit suites.
 
-| Metric | Single-shot LLM | Linux maintainers *(16 drivers)* | Linux-Driver-Agent |
+| Metric | Single-shot LLM | Upstream KUnit | Linux-Driver-Agent |
 | :--- | :---: | :---: | :---: |
 | Compiles | 27.5% (11/40) | 87.5% (14/16) | **97.5% (39/40)** |
-| Passes all tests | 5.0% (2/40) | 87.5% (14/16) | **75.0% (30/40)** |
-| Target function line coverage | 20.8% | 58.1% *(passing)* | **81.9%** |
-| Unseen bugs caught (passing drivers) | 60.0% (3/5) | 37.3% (22/59) | **72.1% (93/129)** |
-| Unseen bugs caught (all 40 drivers) | 1.7% (3/176) | 12.5% (22/176) | **52.8% (93/176)** |
+| Passes KUnit | 5.0% (2/40) | 87.5% (14/16) | **75.0% (30/40)** |
+| Target function line coverage | 20.8% | 58.1% *(14 passing)* | **81.9%** |
+| Held-out mutants detected on passing tasks | 60.0% (3/5) | 37.3% (22/59) | **72.1% (93/129)** |
+| Held-out mutants detected across all 40 tasks | 1.7% (3/176) | 12.5% (22/176) | **52.8% (93/176)** |
 
-On the 11 drivers where both our agent and Linux maintainers' own tests pass (45 unseen bugs), Linux-Driver-Agent caught **66.7% (30/45)** vs. **44.4% (20/45)** — 7 wins, 4 ties, 0 losses, including beating Linux's 396-test `regmap-kunit.c` (60% vs. 40%) and tripling `hid-uclogic-core` (60% vs. 20%).
+The [per-task results](experiments/v1_2_bench2_heldout_mutation/mutation_report.md) list 177 generated held-out mutants. The v1.2 scoring rule counted 176 because only 4 of 5 mutants counted for `v2_hard_hid_uclogic_params`. The all-task score gives no credit for tasks with missing or failing suites.
 
-On `drivers/pwm/core.c` (a subsystem never used during development), tests generated against fixed Linux `6.12.y` in 10 turns caught real upstream bug `d526e11ab274` (*"pwm: Fix invalid state detection"*) when run against buggy Linux `6.12.0`.
+On the 11 tasks where both the agent and upstream suites passed, the agent detected **30/45** mutants and upstream tests detected **20/45**. The agent scored higher on seven tasks and tied on four.
+
+In a separate historical regression check, tests generated on the fixed `drivers/pwm/core.c` detected the defect addressed by [d526e11ab274](datasets/regressions_6_12/v2_hard_pwm_core_d526e11ab274.patch) when run on Linux 6.12.0.
 
 <details>
-<summary>Full benchmark breakdown and v1.0.0 baseline numbers</summary>
+<summary>Breakdown by difficulty, integration mode and held-out subsystem</summary>
 
-| Subset (40-driver benchmark) | Single-shot pass | Agent compile / pass / target cov | Unseen bugs caught |
+| Subset | Single-shot pass | Agent compile / pass / file line coverage | Held-out mutants detected across the subset |
 | :--- | :---: | :---: | :---: |
-| Easy (8 drivers) | 25.0% (2/8) | 100% / 100% / 98.8% | 82.8% (24/29) |
-| Medium (14 drivers) | 0.0% (0/14) | 92.9% / 78.6% / 84.3% | 56.9% (33/58) |
-| Hard (18 drivers) | 0.0% (0/18) | 100% / 61.1% / 72.5% | 40.5% (36/89) |
-| Private `static` drivers (16) | 6.3% (1/16) | 93.8% / 81.3% / 64.1% | 72.6% (45/62, passing) |
-| Unseen subsystems `pwm` + `hid` (6) | 0.0% (0/6) | 100% / 83.3% / 76.8% | 57.1% (16/28; 86.7% on PWM) |
+| Easy (8 tasks) | 25.0% (2/8) | 100% / 100% / 98.8% | 82.8% (24/29) |
+| Medium (14 tasks) | 0.0% (0/14) | 92.9% / 78.6% / 79.6% | 56.9% (33/58) |
+| Hard (18 tasks) | 0.0% (0/18) | 100% / 61.1% / 54.3% | 40.4% (36/89) |
+| In-file tests (16 tasks) | 6.3% (1/16) | 93.8% / 81.3% / 58.3% | 58.3% (42/72) |
+| Held-out `pwm` and `hid` (6 tasks) | 0.0% (0/6) | 100% / 83.3% / 64.2% | 57.1% (16/28) |
 
-Full experiment reports: [V1_2_BENCH2_AGENT_V4_REPORT.md](experiments/V1_2_BENCH2_AGENT_V4_REPORT.md) · [PHASE1_FINAL_REPORT.md](experiments/PHASE1_FINAL_REPORT.md)
+The last two rows overlap the difficulty tiers. Using `integration_mode=in_file_include` from the [task list](datasets/tasks/driver_kunit_bench_v2.jsonl), the agent detected **42/59 (71.2%)** valid mutants on the 13 passing in-file tasks. This calculation uses the per-task rows and corrects the 45/62 figure in the archived summary.
+
+[Per-task coverage](experiments/v1_2_bench2_deepseek_agent_v4/report.md) · [Upstream KUnit results](experiments/v1_2_human_upstream_ref/human_baseline_report.md) · [Earlier benchmark](experiments/PHASE1_FINAL_REPORT.md)
 
 </details>
 
 ## Install
 
-Works on macOS and Linux for offline tests and driver analysis. Full kernel runs need Linux (or a free Google Colab CPU) with `gcc`, `qemu-system-x86_64`, `lcov`, `busybox-static`, and `cpio`.
+Offline tests and driver analysis run on macOS and Linux. Kernel runs require Linux, the [Linux 6.12 source](https://www.kernel.org/), kernel build dependencies, `qemu-system-x86_64`, `lcov`, `busybox-static` and `cpio`. The DeepSeek example uses a model API and may incur charges.
 
 ```bash
 git clone https://github.com/WangWenjie99/linux-driver-agent.git
@@ -62,8 +65,8 @@ cd linux-driver-agent
 # Run all 187 offline tests (no kernel or API key needed)
 python3 -m unittest discover -s tests -p "test_*.py"
 
-# Install CLI (no external dependencies)
-pip install -e .
+# Install the core CLI. For the Gemini backend, use python3 -m pip install -e ".[gemini]"
+python3 -m pip install -e .
 ```
 
 ## Usage
@@ -75,7 +78,7 @@ linux-driver-agent list-tasks --tasks datasets/tasks/driver_kunit_bench_v2.jsonl
 linux-driver-agent analyze drivers/hwmon/tmp102.c --kernel-dir /path/to/linux-6.12
 ```
 
-Run the full Linux 6.12 pipeline (or open [notebooks/06_v1_2_bench2_agent_v4_full.ipynb](notebooks/06_v1_2_bench2_agent_v4_full.ipynb) in Google Colab):
+Run the following commands on Linux. Set `DEEPSEEK_API_KEY` in your environment before the generation step. For Colab, [Notebook 06](notebooks/06_v1_2_bench2_agent_v4_full.ipynb) expects the project in Google Drive, prebuilt kernel caches and a Colab secret. The Linux CLI can build from source without those caches.
 
 ```bash
 # 1. Build the reusable Linux 6.12 base image once
@@ -86,7 +89,7 @@ linux-driver-agent prepare \
     --base-config configs/v1_1_bench2.kunitconfig
 
 # 2. Generate and harden tests with mutation feedback
-export DEEPSEEK_API_KEY="your-api-key"
+: "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY before running the agent}"
 linux-driver-agent run \
     --tasks datasets/tasks/driver_kunit_bench_v2.jsonl \
     --kernel-dir /path/to/linux-6.12 \
@@ -96,7 +99,7 @@ linux-driver-agent run \
     --mode agent --tier all --max-turns 14 \
     --mutation-guided --max-mutation-probes 2 --mutation-probe-mutants 3
 
-# 3. Grade bug-catching power against unseen bugs
+# 3. Evaluate the generated tests on held-out mutants
 linux-driver-agent mutate \
     --tasks datasets/tasks/driver_kunit_bench_v2.jsonl \
     --kernel-dir /path/to/linux-6.12 \
